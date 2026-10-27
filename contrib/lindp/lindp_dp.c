@@ -56,7 +56,7 @@ lindp_nodes_span(Bitmapset *nodes, int *pos, int *min, int *max)
 /*
  * lindp_linked
  *		Are the ranges [i, k] and [k + 1, j] connected by an edge of the
- *		query graph (paper: L can join with R)?
+ *		query graph (paper [1]: L can join with R, paper [3]: linked)?
  *
  * The edge (U, W) connects the ranges if one of them contains U, and the
  * other one contains W.
@@ -133,10 +133,17 @@ lindp_order_to_string(int *order, int n)
 	return buf.data;
 }
 
+/* connectivity of a range of the linearization (paper [3]: v[i][j]) */
+#define LINDP_NOT_COMPUTED		0
+#define LINDP_CONNECTED			1
+#define LINDP_NOT_CONNECTED		2
+
 /*
  * linearized_dp
  *		Construct the best bushy join tree for a linearization (paper:
  *		linearizedDP).
+ *
+ * This is the DP from Figure 6 in [1]:
  *
  *		T = empty DP table of size |V| * |V|
  *		for vi ∈ V
@@ -151,11 +158,50 @@ lindp_order_to_string(int *order, int n)
  *							T[i, i + s − 1] = P
  *		return T[0, |V| − 1]
  *
+ * but with the loops reordered as in Figure 9 in [3], so that we determine
+ * whether L can join with R (paper [3]: linked(i, k, j)) only once for each
+ * range [i, j], instead of once for each split of the range:
+ *
+ *		for i = |V| − 1 ... 0
+ *			for k = i ... |V| − 2
+ *				for j = k + 1 ... |V| − 1
+ *					L = T[i, k], R = T[k + 1, j]
+ *					if v[i, j] not computed
+ *						v[i, j] = linked(i, k, j)
+ *					if v[i, j]
+ *						P = L join R
+ *						if C(P) < C(T[i, j])
+ *							T[i, j] = P
+ *
+ * By Lemma 1 in [3], if there is a join tree for the range [i, j], the
+ * ranges are linked for all splits k where both L and R exist.  So it's
+ * enough to determine linked(i, k, j) for the first such split, and if the
+ * ranges are not linked, none of the other splits can produce a join tree.
+ * (Figure 9 starts with k = i + 1, which is a typo).
+ *
+ * make_join_rel may reject a split (see below), so whether a range has a
+ * join tree is determined by T[i, j].
+ *
+ * Lemma 1 in [3] is formulated for simple graphs, but it holds for
+ * hyperedges too, because linked requires each side of the edge to be
+ * contained in one of the ranges.  If L and R are linked, there is a join
+ * tree for [i, j] where each join is justified by such an edge.  For any
+ * other split k', the lowest join in that tree with inputs on both sides of
+ * k' joins a subset of [i, k'] with a subset of [k' + 1, j], and the edge
+ * justifying it links the two ranges.
+ *
+ * The splits of each range [i, j] are still considered in the order of k, so
+ * the join relations (including the size estimates, determined by the first
+ * pair of inputs) are the same as with the loop order of Figure 6.
+ *
  * The cells of the DP table are join relations.  make_join_rel adds the
- * paths joining L and R to the join relation for the range [i, i + s − 1],
- * and add_path keeps only the cheapest ones, so the cost comparison is
- * implicit.  make_join_rel also rejects joins that are not legal (e.g.
- * because of special joins), in which case the cell may remain empty.
+ * paths joining L and R to the join relation for the range [i, j], and
+ * add_path keeps only the cheapest ones, so the cost comparison is implicit.
+ * make_join_rel also rejects joins that are not legal (e.g. because of
+ * special joins), in which case the cell may remain empty.  A cell T[i, j]
+ * is complete once all splits k < j were considered, i.e. at the beginning
+ * of the iteration for k = j (or at the end of the row), and that's when we
+ * finalize the join relation.
  *
  * The join relations are registered in the planner (join_rel_list), so the
  * caller has to make sure relations built for different linearizations do
@@ -173,6 +219,7 @@ linearized_dp(PlannerInfo *root, LinDPGraph *g, int *order)
 {
 	int			n = g->nnodes;
 	RelOptInfo **T = palloc0_array(RelOptInfo *, n * n);
+	char	   *v = palloc0_array(char, n * n);
 	int		   *pos = palloc_array(int, n);
 	int			nspans = list_length(g->edges);
 	LinDPEdgeSpan *spans = palloc_array(LinDPEdgeSpan, nspans);
@@ -180,6 +227,7 @@ linearized_dp(PlannerInfo *root, LinDPGraph *g, int *order)
 	ListCell   *lc;
 
 #define CELL(i, j)	T[(i) * n + (j)]
+#define V(i, j)		v[(i) * n + (j)]
 
 	for (int i = 0; i < n; i++)
 		pos[order[i]] = i;
@@ -198,33 +246,49 @@ linearized_dp(PlannerInfo *root, LinDPGraph *g, int *order)
 	for (int i = 0; i < n; i++)
 		CELL(i, i) = g->rels[order[i]];
 
-	for (int s = 2; s <= n; s++)
+	for (int i = n - 1; i >= 0; i--)
 	{
-		for (int i = 0; i <= n - s; i++)
+		for (int k = i; k < n - 1; k++)
 		{
+			RelOptInfo *L = CELL(i, k);
+
 			CHECK_FOR_INTERRUPTS();
 
-			for (int j = 1; j <= s - 1; j++)
+			if (L == NULL)
+				continue;
+
+			/* all splits of [i, k] were considered */
+			if (k > i)
+				lindp_finalize_rel(root, L);
+
+			for (int j = k + 1; j < n; j++)
 			{
-				RelOptInfo *L = CELL(i, i + j - 1);
-				RelOptInfo *R = CELL(i + j, i + s - 1);
+				RelOptInfo *R = CELL(k + 1, j);
 				RelOptInfo *P;
 
-				if (L == NULL || R == NULL)
+				if (R == NULL)
 					continue;
 
 				/* if L can join with R */
-				if (!lindp_linked(spans, nspans, i, i + j - 1, i + s - 1))
+				if (V(i, j) == LINDP_NOT_COMPUTED)
+					V(i, j) = lindp_linked(spans, nspans, i, k, j) ?
+						LINDP_CONNECTED : LINDP_NOT_CONNECTED;
+				else
+					Assert((V(i, j) == LINDP_CONNECTED) ==
+						   lindp_linked(spans, nspans, i, k, j));
+
+				if (V(i, j) != LINDP_CONNECTED)
 					continue;
 
 				P = make_join_rel(root, L, R);
 				if (P != NULL)
-					CELL(i, i + s - 1) = P;
+					CELL(i, j) = P;
 			}
-
-			if (CELL(i, i + s - 1) != NULL)
-				lindp_finalize_rel(root, CELL(i, i + s - 1));
 		}
+
+		/* all splits of [i, n - 1] were considered */
+		if (i < n - 1 && CELL(i, n - 1) != NULL)
+			lindp_finalize_rel(root, CELL(i, n - 1));
 	}
 
 	result = CELL(0, n - 1);
@@ -234,6 +298,7 @@ linearized_dp(PlannerInfo *root, LinDPGraph *g, int *order)
 					  lindp_order_to_string(order, n));
 
 	pfree(T);
+	pfree(v);
 	pfree(pos);
 	pfree(spans);
 

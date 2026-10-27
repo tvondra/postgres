@@ -1693,6 +1693,116 @@ lindp_compute_selectivities(LinDPGraph *g)
 }
 
 /*
+ * lindp_get_inner_edge
+ *		Return the simple inner join edge between two nodes, or NULL.
+ */
+static LinDPEdge *
+lindp_get_inner_edge(LinDPGraph *g, int u, int w)
+{
+	int			idx = g->pair_edge[u * g->nnodes + w];
+	LinDPEdge  *edge;
+
+	if (idx < 0)
+		return NULL;
+
+	edge = lindp_get_edge(g, idx);
+
+	return (edge->kind == LINDP_EDGE_INNER) ? edge : NULL;
+}
+
+/*
+ * lindp_add_crossproduct_edges
+ *		Add crossproduct edges for potentially beneficial crossproducts.
+ *
+ * This is the heuristic from Section 4 of [2]: for all pairs of neighboring
+ * edges e1 = (u, v) and e2 = (v, w), add an artificial crossproduct edge
+ * (u, w) with selectivity 1, if the crossproduct is smaller than the results
+ * of both joins:
+ *
+ *		|u × w| < |u ⋈ v| ∧ |u × w| < |v ⋈ w|
+ *
+ * The text of [2] says the crossproduct edge is (v, w), which is a typo (see
+ * the example in Fig. 7).
+ *
+ * This lets the DP bypass expensive joins with a large relation, by building
+ * the crossproduct of small relations first.  Only paths of length two are
+ * analyzed, which keeps the cost of the heuristic low.
+ *
+ * To not bypass non-inner joins by crossproducts, only paths of regular
+ * (inner join) edges are considered.  The crossproduct edges are extended to
+ * respect the special joins just like any other edge, and those that do not
+ * remain simple are discarded.  That is specific to this implementation, as
+ * is the lack of any updates of the edges for non-inner joins, which [1]
+ * (Sec. 2) requires when adding crossproducts.  The paths of inner join
+ * edges and join_is_legal guarantee the joins are valid anyway.
+ *
+ * The crossproduct edges never get into the minimum spanning tree (u and w
+ * are connected through v by edges ordered before the crossproduct edge), so
+ * they do not affect the linearization.  But the DP considers crossproducts
+ * for ranges of the linearization where u and w are not connected otherwise.
+ *
+ * This differs from [2], which suggests using upper bounds of the
+ * cardinalities, as crossproducts can be disastrous if the cardinalities are
+ * underestimated.  We only have the estimates, so the heuristic can be
+ * disabled by lindp.crossproducts.
+ */
+static void
+lindp_add_crossproduct_edges(LinDPGraph *g)
+{
+	int			n = g->nnodes;
+	int		   *neighbors = palloc_array(int, n);
+
+	for (int v = 0; v < n; v++)
+	{
+		int			nneighbors = 0;
+
+		/* nodes connected to v by inner join edges */
+		for (int u = 0; u < n; u++)
+		{
+			if (lindp_get_inner_edge(g, u, v) != NULL)
+				neighbors[nneighbors++] = u;
+		}
+
+		for (int a = 0; a < nneighbors; a++)
+		{
+			int			u = neighbors[a];
+			LinDPEdge  *e1 = lindp_get_inner_edge(g, u, v);
+
+			for (int b = a + 1; b < nneighbors; b++)
+			{
+				int			w = neighbors[b];
+				LinDPEdge  *e2 = lindp_get_inner_edge(g, v, w);
+				double		cross = g->card[u] * g->card[w];
+				Bitmapset  *left;
+				Bitmapset  *right;
+
+				/* u and w are connected directly already */
+				if (g->pair_edge[u * n + w] >= 0)
+					continue;
+
+				/* |u × w| < |u ⋈ v| ∧ |u × w| < |v ⋈ w| */
+				if (cross >= g->card[u] * g->card[v] * e1->selectivity ||
+					cross >= g->card[v] * g->card[w] * e2->selectivity)
+					continue;
+
+				left = bms_make_singleton(u);
+				right = bms_make_singleton(w);
+
+				if (!lindp_close_sides(g, LINDP_EDGE_CROSS, &left, &right) ||
+					bms_membership(left) != BMS_SINGLETON ||
+					bms_membership(right) != BMS_SINGLETON)
+					continue;
+
+				lindp_insert_edge(g, LINDP_EDGE_CROSS, JOIN_INNER,
+								  left, right, NIL);
+			}
+		}
+	}
+
+	pfree(neighbors);
+}
+
+/*
  * lindp_build_graph
  *		Build the query hypergraph for the initial rels of a join search.
  */
@@ -1739,6 +1849,9 @@ lindp_build_graph(PlannerInfo *root, List *initial_rels)
 	lindp_add_pair_edges(g);
 
 	lindp_compute_selectivities(g);
+
+	if (lindp_crossproducts)
+		lindp_add_crossproduct_edges(g);
 
 	return g;
 }

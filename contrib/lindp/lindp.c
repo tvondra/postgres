@@ -7,7 +7,8 @@
  * time, by restricting the dynamic programming to a linearized search space:
  *
  * 1. Build the query hypergraph, with edges for join predicates, non-inner
- *	  joins and lateral references, and compute a minimum spanning tree.
+ *	  joins, lateral references and potentially beneficial crossproducts,
+ *	  and compute a minimum spanning tree.
  *
  * 2. Linearize the spanning tree using the IKKBZ algorithm, generalized to
  *	  hypergraphs.  This gives a linearization for each start relation.
@@ -63,6 +64,7 @@ static bool lindp_enabled = true;
 static int	lindp_min_relations = 12;
 static int	lindp_max_relations = 100;
 int			lindp_seeds = 10;
+bool		lindp_crossproducts = true;
 
 static join_search_hook_type prev_join_search_hook = NULL;
 
@@ -112,6 +114,17 @@ _PG_init(void)
 							PGC_USERSET,
 							0,
 							NULL, NULL, NULL);
+
+	DefineCustomBoolVariable("lindp.crossproducts",
+							 "Enables crossproducts considered beneficial by LinDP++.",
+							 "Adds a crossproduct edge between two relations joined to the same "
+							 "relation, if the crossproduct is estimated to be smaller than both "
+							 "joins.",
+							 &lindp_crossproducts,
+							 true,
+							 PGC_USERSET,
+							 0,
+							 NULL, NULL, NULL);
 
 	MarkGUCPrefixReserved("lindp");
 

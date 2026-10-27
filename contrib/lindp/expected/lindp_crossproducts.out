@@ -1,0 +1,187 @@
+--
+-- Tests for the crossproduct heuristic of LinDP++ (lindp.crossproducts).
+--
+-- The query graph is the example from Figure 7 in the LinDP++ paper (scaled
+-- down): two chains A - B - C and D - E - F of small relations joined to a
+-- large one, with the large relations B and E joined by a key.  The
+-- crossproducts A x C and D x F are smaller than the joins they bypass, so
+-- the heuristic adds crossproduct edges (A, C) and (D, F) to the query graph,
+-- and the DP may use them (here to look up B using an index on both join
+-- keys).  The graph is printed by DEBUG messages.
+--
+LOAD 'lindp';
+SET lindp.enabled = on;
+SET lindp.min_relations = 2;
+SET lindp.seeds = 0;
+SET max_parallel_workers_per_gather = 0;
+CREATE TABLE lindp_cp_a (x int) WITH (autovacuum_enabled = off);
+CREATE TABLE lindp_cp_b (id int, a int, c int) WITH (autovacuum_enabled = off);
+CREATE TABLE lindp_cp_c (x int) WITH (autovacuum_enabled = off);
+CREATE TABLE lindp_cp_d (x int) WITH (autovacuum_enabled = off);
+CREATE TABLE lindp_cp_e (id int, b int, d int, f int) WITH (autovacuum_enabled = off);
+CREATE TABLE lindp_cp_f (x int) WITH (autovacuum_enabled = off);
+INSERT INTO lindp_cp_a SELECT i FROM generate_series(0, 4) s(i);
+INSERT INTO lindp_cp_b SELECT i, i % 100, (i / 100) % 100 FROM generate_series(1, 20000) s(i);
+INSERT INTO lindp_cp_c SELECT i FROM generate_series(0, 9) s(i);
+INSERT INTO lindp_cp_d SELECT i FROM generate_series(0, 29) s(i);
+INSERT INTO lindp_cp_e SELECT i, i, i % 100, (i / 100) % 100 FROM generate_series(1, 20000) s(i);
+INSERT INTO lindp_cp_f SELECT i FROM generate_series(0, 19) s(i);
+CREATE INDEX ON lindp_cp_b (a, c);
+CREATE INDEX ON lindp_cp_e (d, f);
+CREATE INDEX ON lindp_cp_e (b);
+ANALYZE lindp_cp_a, lindp_cp_b, lindp_cp_c, lindp_cp_d, lindp_cp_e, lindp_cp_f;
+-- without the crossproduct edges, only joins along the join predicates
+SET lindp.crossproducts = off;
+EXPLAIN (COSTS OFF)
+SELECT count(*)
+  FROM lindp_cp_a a, lindp_cp_b b, lindp_cp_c c,
+       lindp_cp_d d, lindp_cp_e e, lindp_cp_f f
+ WHERE a.x = b.a AND b.c = c.x AND b.id = e.b
+   AND d.x = e.d AND e.f = f.x;
+                                       QUERY PLAN                                        
+-----------------------------------------------------------------------------------------
+ Aggregate
+   ->  Hash Join
+         Hash Cond: (e.d = d.x)
+         ->  Hash Join
+               Hash Cond: (e.f = f.x)
+               ->  Nested Loop
+                     ->  Hash Join
+                           Hash Cond: (b.c = c.x)
+                           ->  Merge Join
+                                 Merge Cond: (b.a = a.x)
+                                 ->  Index Scan using lindp_cp_b_a_c_idx on lindp_cp_b b
+                                 ->  Sort
+                                       Sort Key: a.x
+                                       ->  Seq Scan on lindp_cp_a a
+                           ->  Hash
+                                 ->  Seq Scan on lindp_cp_c c
+                     ->  Index Scan using lindp_cp_e_b_idx on lindp_cp_e e
+                           Index Cond: (b = b.id)
+               ->  Hash
+                     ->  Seq Scan on lindp_cp_f f
+         ->  Hash
+               ->  Seq Scan on lindp_cp_d d
+(22 rows)
+
+SELECT count(*)
+  FROM lindp_cp_a a, lindp_cp_b b, lindp_cp_c c,
+       lindp_cp_d d, lindp_cp_e e, lindp_cp_f f
+ WHERE a.x = b.a AND b.c = c.x AND b.id = e.b
+   AND d.x = e.d AND e.f = f.x;
+ count 
+-------
+   100
+(1 row)
+
+-- with the crossproduct edges (A, C) and (D, F), the plan may use them
+SET lindp.crossproducts = on;
+SET client_min_messages = debug1;
+EXPLAIN (COSTS OFF)
+SELECT count(*)
+  FROM lindp_cp_a a, lindp_cp_b b, lindp_cp_c c,
+       lindp_cp_d d, lindp_cp_e e, lindp_cp_f f
+ WHERE a.x = b.a AND b.c = c.x AND b.id = e.b
+   AND d.x = e.d AND e.f = f.x;
+DEBUG:  LinDP++ edge 0: {0} - {1} kind 1 jointype 0 sel 0.01 (mst)
+DEBUG:  LinDP++ edge 1: {1} - {2} kind 1 jointype 0 sel 0.01 (mst)
+DEBUG:  LinDP++ edge 2: {1} - {4} kind 1 jointype 0 sel 5e-05 (mst)
+DEBUG:  LinDP++ edge 3: {3} - {4} kind 1 jointype 0 sel 0.01 (mst)
+DEBUG:  LinDP++ edge 4: {4} - {5} kind 1 jointype 0 sel 0.01 (mst)
+DEBUG:  LinDP++ edge 5: {0} - {2} kind 0 jointype 0 sel 1
+DEBUG:  LinDP++ edge 6: {3} - {5} kind 0 jointype 0 sel 1
+DEBUG:  LinDP++ linearization 0 (start 0, cost 1226): 0 1 2 4 5 3
+DEBUG:  LinDP++ linearization 1 (start 1, cost 1226): 1 0 2 4 5 3
+DEBUG:  LinDP++ linearization 2 (start 2, cost 2226): 2 1 0 4 5 3
+DEBUG:  LinDP++ linearization 3 (start 5, cost 6466): 5 4 3 1 0 2
+DEBUG:  LinDP++ linearization 4 (start 4, cost 6466): 4 5 3 1 0 2
+DEBUG:  LinDP++ linearization 5 (start 3, cost 8466): 3 4 5 1 0 2
+                                    QUERY PLAN                                     
+-----------------------------------------------------------------------------------
+ Aggregate
+   ->  Hash Join
+         Hash Cond: (e.d = d.x)
+         ->  Hash Join
+               Hash Cond: (e.f = f.x)
+               ->  Nested Loop
+                     ->  Merge Join
+                           Merge Cond: ((b.a = a.x) AND (b.c = c.x))
+                           ->  Index Scan using lindp_cp_b_a_c_idx on lindp_cp_b b
+                           ->  Sort
+                                 Sort Key: a.x, c.x
+                                 ->  Nested Loop
+                                       ->  Seq Scan on lindp_cp_c c
+                                       ->  Materialize
+                                             ->  Seq Scan on lindp_cp_a a
+                     ->  Index Scan using lindp_cp_e_b_idx on lindp_cp_e e
+                           Index Cond: (b = b.id)
+               ->  Hash
+                     ->  Seq Scan on lindp_cp_f f
+         ->  Hash
+               ->  Seq Scan on lindp_cp_d d
+(21 rows)
+
+RESET client_min_messages;
+SELECT count(*)
+  FROM lindp_cp_a a, lindp_cp_b b, lindp_cp_c c,
+       lindp_cp_d d, lindp_cp_e e, lindp_cp_f f
+ WHERE a.x = b.a AND b.c = c.x AND b.id = e.b
+   AND d.x = e.d AND e.f = f.x;
+ count 
+-------
+   100
+(1 row)
+
+-- the standard join search does not consider the crossproducts
+SET lindp.enabled = off;
+SELECT count(*)
+  FROM lindp_cp_a a, lindp_cp_b b, lindp_cp_c c,
+       lindp_cp_d d, lindp_cp_e e, lindp_cp_f f
+ WHERE a.x = b.a AND b.c = c.x AND b.id = e.b
+   AND d.x = e.d AND e.f = f.x;
+ count 
+-------
+   100
+(1 row)
+
+SET lindp.enabled = on;
+-- crossproducts must not bypass non-inner joins: A x C would be smaller
+-- than the joins, but the path A - B - C goes through a left join
+SET client_min_messages = debug1;
+EXPLAIN (COSTS OFF)
+SELECT count(*)
+  FROM lindp_cp_a a
+  JOIN lindp_cp_b b ON a.x = b.a
+  LEFT JOIN lindp_cp_c c ON b.c = c.x;
+DEBUG:  LinDP++ edge 0: {1} - {2} kind 4 jointype 1 sel 0.01 (mst)
+DEBUG:  LinDP++ edge 1: {0} - {1} kind 1 jointype 0 sel 0.01 (mst)
+DEBUG:  LinDP++ linearization 0 (start 0, cost 2000): 0 1 2
+DEBUG:  LinDP++ linearization 1 (start 1, cost 2000): 1 0 2
+DEBUG:  LinDP++ linearization 2 (start 2, cost 2100): 2 1 0
+                                 QUERY PLAN                                 
+----------------------------------------------------------------------------
+ Aggregate
+   ->  Hash Left Join
+         Hash Cond: (b.c = c.x)
+         ->  Merge Join
+               Merge Cond: (b.a = a.x)
+               ->  Index Only Scan using lindp_cp_b_a_c_idx on lindp_cp_b b
+               ->  Sort
+                     Sort Key: a.x
+                     ->  Seq Scan on lindp_cp_a a
+         ->  Hash
+               ->  Seq Scan on lindp_cp_c c
+(11 rows)
+
+RESET client_min_messages;
+SELECT count(*)
+  FROM lindp_cp_a a
+  JOIN lindp_cp_b b ON a.x = b.a
+  LEFT JOIN lindp_cp_c c ON b.c = c.x;
+ count 
+-------
+  1000
+(1 row)
+
+DROP TABLE lindp_cp_a, lindp_cp_b, lindp_cp_c, lindp_cp_d, lindp_cp_e,
+  lindp_cp_f;

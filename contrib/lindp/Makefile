@@ -12,6 +12,7 @@ PGFILEDESC = "lindp - LinDP++ join order search"
 
 REGRESS = \
 	lindp_basic \
+	lindp_crossproducts \
 	lindp_antijoin \
 	lindp_failure \
 	lindp_fail_degenerate_join \

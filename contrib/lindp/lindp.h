@@ -124,6 +124,7 @@ lindp_get_edge(LinDPGraph *g, int i)
 
 /* GUC variables (lindp.c) */
 extern int	lindp_seeds;
+extern bool lindp_crossproducts;
 
 /* lindp_graph.c */
 extern LinDPGraph *lindp_build_graph(PlannerInfo *root, List *initial_rels);

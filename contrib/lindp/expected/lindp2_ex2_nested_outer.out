@@ -45,12 +45,12 @@ FROM (ex2_t1 JOIN ex2_t2 ON ex2_t2.id = ex2_t1.id)
                              QUERY PLAN                             
 --------------------------------------------------------------------
  Hash Join
-   Hash Cond: (ex2_t5.id = ex2_t2.id)
-   ->  Seq Scan on ex2_t5
+   Hash Cond: (ex2_t1.id = ex2_t2.id)
+   ->  Seq Scan on ex2_t1
    ->  Hash
          ->  Hash Join
-               Hash Cond: (ex2_t1.id = ex2_t2.id)
-               ->  Seq Scan on ex2_t1
+               Hash Cond: (ex2_t5.id = ex2_t2.id)
+               ->  Seq Scan on ex2_t5
                ->  Hash
                      ->  Hash Right Join
                            Hash Cond: (ex2_t3.id = ex2_t2.id)
@@ -79,12 +79,12 @@ LIMIT 5;
    ->  Sort
          Sort Key: ex2_t1.id
          ->  Hash Join
-               Hash Cond: (ex2_t5.id = ex2_t2.id)
-               ->  Seq Scan on ex2_t5
+               Hash Cond: (ex2_t1.id = ex2_t2.id)
+               ->  Seq Scan on ex2_t1
                ->  Hash
                      ->  Hash Join
-                           Hash Cond: (ex2_t1.id = ex2_t2.id)
-                           ->  Seq Scan on ex2_t1
+                           Hash Cond: (ex2_t5.id = ex2_t2.id)
+                           ->  Seq Scan on ex2_t5
                            ->  Hash
                                  ->  Hash Right Join
                                        Hash Cond: (ex2_t3.id = ex2_t2.id)

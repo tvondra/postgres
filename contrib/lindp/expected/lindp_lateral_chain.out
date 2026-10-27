@@ -117,10 +117,10 @@ SELECT count(*)
          ->  Nested Loop
                ->  Nested Loop
                      ->  Hash Join
-                           Hash Cond: (r1.k = r0.j)
-                           ->  Seq Scan on lchain r1
+                           Hash Cond: (r0.j = r1.k)
+                           ->  Seq Scan on lchain r0
                            ->  Hash
-                                 ->  Seq Scan on lchain r0
+                                 ->  Seq Scan on lchain r1
                      ->  Memoize
                            Cache Key: r0.j, r1.k
                            Cache Mode: binary

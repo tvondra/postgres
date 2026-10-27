@@ -26,15 +26,15 @@ FROM t1
 ------------------------------------------------
  Hash Left Join
    Hash Cond: ((t4.b = t3.a) AND (t2.b = t3.b))
-   ->  Hash Join
-         Hash Cond: (t1.a = t4.a)
-         ->  Hash Left Join
-               Hash Cond: (t1.a = t2.b)
+   ->  Hash Left Join
+         Hash Cond: (t1.a = t2.b)
+         ->  Hash Join
+               Hash Cond: (t1.a = t4.a)
                ->  Seq Scan on t1
                ->  Hash
-                     ->  Seq Scan on t2
+                     ->  Seq Scan on t4
          ->  Hash
-               ->  Seq Scan on t4
+               ->  Seq Scan on t2
    ->  Hash
          ->  Seq Scan on t3
 (13 rows)

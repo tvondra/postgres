@@ -45,25 +45,25 @@ FROM ((rb_b JOIN rb_e ON rb_b.id = rb_e.id)
       ON rb_e.id = rb_f.id),
      LATERAL (SELECT x.id, x.k, x.v FROM rb_e x
               WHERE x.v = rb_a.v AND x.k = rb_b.k OFFSET 0) s0;
-                                 QUERY PLAN                                 
-----------------------------------------------------------------------------
+                              QUERY PLAN                              
+----------------------------------------------------------------------
  Aggregate
    ->  Nested Loop
          ->  Hash Right Join
                Hash Cond: (rb_f.id = rb_e.id)
-               ->  Hash Join
-                     Hash Cond: (rb_d.id = rb_c.id)
-                     ->  Seq Scan on rb_d
-                     ->  Hash
-                           ->  Hash Join
-                                 Hash Cond: (rb_f.id = rb_c.id)
-                                 ->  Seq Scan on rb_f
-                                 ->  Hash
-                                       ->  Hash Left Join
-                                             Hash Cond: (rb_c.id = rb_a.id)
+               ->  Hash Left Join
+                     Hash Cond: (rb_c.id = rb_a.id)
+                     ->  Hash Join
+                           Hash Cond: (rb_d.id = rb_c.id)
+                           ->  Seq Scan on rb_d
+                           ->  Hash
+                                 ->  Hash Join
+                                       Hash Cond: (rb_f.id = rb_c.id)
+                                       ->  Seq Scan on rb_f
+                                       ->  Hash
                                              ->  Seq Scan on rb_c
-                                             ->  Hash
-                                                   ->  Seq Scan on rb_a
+                     ->  Hash
+                           ->  Seq Scan on rb_a
                ->  Hash
                      ->  Hash Join
                            Hash Cond: (rb_e.id = rb_b.id)

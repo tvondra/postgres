@@ -187,19 +187,19 @@ FULL JOIN (
 		WHERE r9.y = r2.y AND r9.x = r9.id
 	) s3
 ) ON goo_x.x = r2.id AND goo_x.id = s3.v0;
-                            QUERY PLAN                             
--------------------------------------------------------------------
+                         QUERY PLAN                          
+-------------------------------------------------------------
  Hash Full Join
    Hash Cond: ((r2.id = goo_x.x) AND (r8.id = goo_x.id))
    ->  Nested Loop
          ->  Seq Scan on goo_a r2
          ->  Nested Loop
-               ->  Seq Scan on goo_b
+               ->  Nested Loop
+                     ->  Seq Scan on goo_c r9
+                           Filter: ((x = id) AND (r2.y = y))
+                     ->  Seq Scan on goo_b
                ->  Materialize
-                     ->  Nested Loop
-                           ->  Seq Scan on goo_c r9
-                                 Filter: ((x = id) AND (r2.y = y))
-                           ->  Seq Scan on goo_b r8
+                     ->  Seq Scan on goo_b r8
    ->  Hash
          ->  Seq Scan on goo_x
 (13 rows)

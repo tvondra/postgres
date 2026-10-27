@@ -50,43 +50,44 @@ EXPLAIN (COSTS OFF)
 SELECT * FROM aj_a JOIN aj_e ON aj_e.id = aj_a.id
 WHERE NOT EXISTS (SELECT 1 FROM aj_b JOIN aj_c ON aj_b.id = aj_c.id
 				  WHERE aj_b.id = aj_a.id);
-                       QUERY PLAN                        
----------------------------------------------------------
- Nested Loop Anti Join
-   ->  Hash Join
-         Hash Cond: (aj_e.id = aj_a.id)
-         ->  Seq Scan on aj_e
-         ->  Hash
-               ->  Seq Scan on aj_a
-   ->  Hash Join
-         Hash Cond: (aj_c.id = aj_b.id)
-         ->  Seq Scan on aj_c
-         ->  Hash
-               ->  Index Only Scan using aj_b_id on aj_b
-                     Index Cond: (id = aj_a.id)
-(12 rows)
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Nested Loop
+   Join Filter: (aj_a.id = aj_e.id)
+   ->  Nested Loop Anti Join
+         ->  Seq Scan on aj_a
+         ->  Hash Join
+               Hash Cond: (aj_c.id = aj_b.id)
+               ->  Seq Scan on aj_c
+               ->  Hash
+                     ->  Index Only Scan using aj_b_id on aj_b
+                           Index Cond: (id = aj_a.id)
+   ->  Seq Scan on aj_e
+(11 rows)
 
 -- The same shape with EXISTS (a semi-join) fails for the same reason.
 EXPLAIN (COSTS OFF)
 SELECT * FROM aj_a JOIN aj_e ON aj_e.id = aj_a.id
 WHERE EXISTS (SELECT 1 FROM aj_b JOIN aj_c ON aj_b.id = aj_c.id
 			  WHERE aj_b.id = aj_a.id);
-                       QUERY PLAN                        
----------------------------------------------------------
- Nested Loop Semi Join
-   ->  Hash Join
-         Hash Cond: (aj_e.id = aj_a.id)
-         ->  Seq Scan on aj_e
-         ->  Hash
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Hash Join
+   Hash Cond: (aj_e.id = aj_b.id)
+   ->  Seq Scan on aj_e
+   ->  Hash
+         ->  Nested Loop Semi Join
                ->  Seq Scan on aj_a
-   ->  Hash Join
-         Hash Cond: (aj_c.id = aj_b.id)
-         ->  Index Only Scan using aj_c_id on aj_c
-               Index Cond: (id = aj_e.id)
-         ->  Hash
-               ->  Index Only Scan using aj_b_id on aj_b
-                     Index Cond: (id = aj_e.id)
-(13 rows)
+               ->  Hash Join
+                     Hash Cond: (aj_c.id = aj_b.id)
+                     ->  Bitmap Heap Scan on aj_c
+                           Recheck Cond: (aj_a.id = id)
+                           ->  Bitmap Index Scan on aj_c_id
+                                 Index Cond: (id = aj_a.id)
+                     ->  Hash
+                           ->  Index Only Scan using aj_b_id on aj_b
+                                 Index Cond: (id = aj_a.id)
+(15 rows)
 
 -- Negative control: an all-inner-join version of the same shape linearizes
 -- fine, so lindp_interval_dp() succeeds and the flag is false.
@@ -118,42 +119,43 @@ EXPLAIN (COSTS OFF)
 SELECT * FROM aj_a JOIN aj_e ON aj_e.id = aj_a.id
 WHERE NOT EXISTS (SELECT 1 FROM aj_b JOIN aj_c ON aj_b.id = aj_c.id
 				  WHERE aj_b.id = aj_a.id);
-                       QUERY PLAN                        
----------------------------------------------------------
- Nested Loop Anti Join
-   ->  Hash Join
-         Hash Cond: (aj_e.id = aj_a.id)
-         ->  Seq Scan on aj_e
-         ->  Hash
-               ->  Seq Scan on aj_a
-   ->  Hash Join
-         Hash Cond: (aj_c.id = aj_b.id)
-         ->  Seq Scan on aj_c
-         ->  Hash
-               ->  Index Only Scan using aj_b_id on aj_b
-                     Index Cond: (id = aj_a.id)
-(12 rows)
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Nested Loop
+   Join Filter: (aj_a.id = aj_e.id)
+   ->  Nested Loop Anti Join
+         ->  Seq Scan on aj_a
+         ->  Hash Join
+               Hash Cond: (aj_c.id = aj_b.id)
+               ->  Seq Scan on aj_c
+               ->  Hash
+                     ->  Index Only Scan using aj_b_id on aj_b
+                           Index Cond: (id = aj_a.id)
+   ->  Seq Scan on aj_e
+(11 rows)
 
 EXPLAIN (COSTS OFF)
 SELECT * FROM aj_a JOIN aj_e ON aj_e.id = aj_a.id
 WHERE EXISTS (SELECT 1 FROM aj_b JOIN aj_c ON aj_b.id = aj_c.id
 			  WHERE aj_b.id = aj_a.id);
-                       QUERY PLAN                        
----------------------------------------------------------
- Nested Loop Semi Join
-   ->  Hash Join
-         Hash Cond: (aj_e.id = aj_a.id)
-         ->  Seq Scan on aj_e
-         ->  Hash
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Hash Join
+   Hash Cond: (aj_e.id = aj_b.id)
+   ->  Seq Scan on aj_e
+   ->  Hash
+         ->  Nested Loop Semi Join
                ->  Seq Scan on aj_a
-   ->  Hash Join
-         Hash Cond: (aj_c.id = aj_b.id)
-         ->  Index Only Scan using aj_c_id on aj_c
-               Index Cond: (id = aj_e.id)
-         ->  Hash
-               ->  Index Only Scan using aj_b_id on aj_b
-                     Index Cond: (id = aj_e.id)
-(13 rows)
+               ->  Hash Join
+                     Hash Cond: (aj_c.id = aj_b.id)
+                     ->  Bitmap Heap Scan on aj_c
+                           Recheck Cond: (aj_a.id = id)
+                           ->  Bitmap Index Scan on aj_c_id
+                                 Index Cond: (id = aj_a.id)
+                     ->  Hash
+                           ->  Index Only Scan using aj_b_id on aj_b
+                                 Index Cond: (id = aj_a.id)
+(15 rows)
 
 SET lindp.enabled = off;
 EXPLAIN (COSTS OFF)

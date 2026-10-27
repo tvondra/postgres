@@ -29,6 +29,9 @@
 --   Every linearization fails in linearized_dp() with:
 --     ERROR:  LinDP++: no valid join tree for linearization ...
 --   (and aborts with Assert(false) in assert-enabled builds).
+--
+-- Fixed by treating {b, c} as a rigid set, joined to {a} as a unit (see
+-- lindp_collect_special_joins), so the queries below now get a plan.
 -- ===========================================================================
 
 LOAD 'lindp';
@@ -159,16 +162,16 @@ JOIN phv_p7 ON phv_p7.id = phv_p6.id
 JOIN phv_p8 ON phv_p8.id = phv_p7.id;
 
 -- ---------------------------------------------------------------------------
--- Failing queries under LinDP++
--- (Note: on assert-enabled builds, the first failing query below triggers
--- Assert(false) in lindp_failure(); on non-assert builds each raises ERROR.)
+-- Previously failing queries under LinDP++
+-- (Note: on assert-enabled builds, the first failing query below triggered
+-- Assert(false) in lindp_failure(); on non-assert builds each raised ERROR.)
 -- ---------------------------------------------------------------------------
 SET geqo = off;
 SET geqo_threshold = 12;
 SET lindp.enabled = on;
 
 -- Query 3 first (uses default lindp.min_relations = 12 and lindp.seeds = 10):
--- Fails with: ERROR:  LinDP++: no valid join tree for linearization ...
+-- Used to fail with: ERROR:  LinDP++: no valid join tree for linearization ...
 EXPLAIN (COSTS OFF)
 SELECT phv_x.id, ss.v
 FROM phv_x
@@ -187,7 +190,7 @@ JOIN phv_p7 ON phv_p7.id = phv_p6.id
 JOIN phv_p8 ON phv_p8.id = phv_p7.id;
 
 -- Query 1 (4-table minimal reproducer, with lindp.min_relations = 2):
--- Fails with: ERROR:  LinDP++: no valid join tree for linearization 3 1 2 0
+-- Used to fail with: ERROR:  LinDP++: no valid join tree for linearization 3 1 2 0
 SET lindp.min_relations = 2;
 
 EXPLAIN (COSTS OFF)
@@ -200,7 +203,7 @@ LEFT JOIN
 ON phv_x.id = phv_a.id;
 
 -- Query 2 (4-table FROM-less LATERAL with reduced FULL JOIN):
--- Fails with: ERROR:  LinDP++: no valid join tree for linearization 3 2 0 1
+-- Used to fail with: ERROR:  LinDP++: no valid join tree for linearization 3 2 0 1
 EXPLAIN (COSTS OFF)
 SELECT s2.v0
 FROM phv_x r1

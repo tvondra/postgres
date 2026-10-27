@@ -47,23 +47,22 @@ FROM ex1_t1
                           QUERY PLAN                          
 --------------------------------------------------------------
  Hash Left Join
-   Hash Cond: (ex1_t1.id = ex1_t4.id)
-   ->  Hash Left Join
-         Hash Cond: (ex1_t5.id = ex1_t1.id)
-         ->  Seq Scan on ex1_t5
-         ->  Hash
+   Hash Cond: (ex1_t5.id = ex1_t1.id)
+   ->  Seq Scan on ex1_t5
+   ->  Hash
+         ->  Nested Loop Left Join
+               Join Filter: (ex1_t4.id = ex1_t1.id)
                ->  Hash Join
-                     Hash Cond: (ex1_t2.id = ex1_t3.id)
+                     Hash Cond: (ex1_t1.id = ex1_t2.id)
                      ->  Hash Join
-                           Hash Cond: (ex1_t1.id = ex1_t2.id)
+                           Hash Cond: (ex1_t1.id = ex1_t3.id)
                            ->  Seq Scan on ex1_t1
                            ->  Hash
-                                 ->  Seq Scan on ex1_t2
+                                 ->  Seq Scan on ex1_t3
                      ->  Hash
-                           ->  Seq Scan on ex1_t3
-   ->  Hash
-         ->  Seq Scan on ex1_t4
-(17 rows)
+                           ->  Seq Scan on ex1_t2
+               ->  Seq Scan on ex1_t4
+(16 rows)
 
 -- Show a deterministic slice of the actual result for illustration.
 EXPLAIN (COSTS OFF)
@@ -82,23 +81,22 @@ LIMIT 5;
    ->  Sort
          Sort Key: ex1_t5.id
          ->  Hash Left Join
-               Hash Cond: (ex1_t1.id = ex1_t4.id)
-               ->  Hash Left Join
-                     Hash Cond: (ex1_t5.id = ex1_t1.id)
-                     ->  Seq Scan on ex1_t5
-                     ->  Hash
+               Hash Cond: (ex1_t5.id = ex1_t1.id)
+               ->  Seq Scan on ex1_t5
+               ->  Hash
+                     ->  Nested Loop Left Join
+                           Join Filter: (ex1_t4.id = ex1_t1.id)
                            ->  Hash Join
-                                 Hash Cond: (ex1_t2.id = ex1_t3.id)
+                                 Hash Cond: (ex1_t1.id = ex1_t2.id)
                                  ->  Hash Join
-                                       Hash Cond: (ex1_t1.id = ex1_t2.id)
+                                       Hash Cond: (ex1_t1.id = ex1_t3.id)
                                        ->  Seq Scan on ex1_t1
                                        ->  Hash
-                                             ->  Seq Scan on ex1_t2
+                                             ->  Seq Scan on ex1_t3
                                  ->  Hash
-                                       ->  Seq Scan on ex1_t3
-               ->  Hash
-                     ->  Seq Scan on ex1_t4
-(20 rows)
+                                       ->  Seq Scan on ex1_t2
+                           ->  Seq Scan on ex1_t4
+(19 rows)
 
 -- explore a bigger part of the search space
 SET lindp.seeds = 10;
@@ -116,20 +114,19 @@ FROM ex1_t1
    Hash Cond: (ex1_t5.id = ex1_t1.id)
    ->  Seq Scan on ex1_t5
    ->  Hash
-         ->  Hash Left Join
-               Hash Cond: (ex1_t1.id = ex1_t4.id)
+         ->  Nested Loop Left Join
+               Join Filter: (ex1_t4.id = ex1_t1.id)
                ->  Hash Join
-                     Hash Cond: (ex1_t2.id = ex1_t3.id)
+                     Hash Cond: (ex1_t1.id = ex1_t2.id)
                      ->  Hash Join
-                           Hash Cond: (ex1_t1.id = ex1_t2.id)
+                           Hash Cond: (ex1_t1.id = ex1_t3.id)
                            ->  Seq Scan on ex1_t1
                            ->  Hash
-                                 ->  Seq Scan on ex1_t2
+                                 ->  Seq Scan on ex1_t3
                      ->  Hash
-                           ->  Seq Scan on ex1_t3
-               ->  Hash
-                     ->  Seq Scan on ex1_t4
-(17 rows)
+                           ->  Seq Scan on ex1_t2
+               ->  Seq Scan on ex1_t4
+(16 rows)
 
 EXPLAIN (COSTS OFF)
 SELECT ex1_t1.id AS t1, ex1_t2.id AS t2, ex1_t3.id AS t3,
@@ -150,20 +147,19 @@ LIMIT 5;
                Hash Cond: (ex1_t5.id = ex1_t1.id)
                ->  Seq Scan on ex1_t5
                ->  Hash
-                     ->  Hash Left Join
-                           Hash Cond: (ex1_t1.id = ex1_t4.id)
+                     ->  Nested Loop Left Join
+                           Join Filter: (ex1_t4.id = ex1_t1.id)
                            ->  Hash Join
-                                 Hash Cond: (ex1_t2.id = ex1_t3.id)
+                                 Hash Cond: (ex1_t1.id = ex1_t2.id)
                                  ->  Hash Join
-                                       Hash Cond: (ex1_t1.id = ex1_t2.id)
+                                       Hash Cond: (ex1_t1.id = ex1_t3.id)
                                        ->  Seq Scan on ex1_t1
                                        ->  Hash
-                                             ->  Seq Scan on ex1_t2
+                                             ->  Seq Scan on ex1_t3
                                  ->  Hash
-                                       ->  Seq Scan on ex1_t3
-                           ->  Hash
-                                 ->  Seq Scan on ex1_t4
-(20 rows)
+                                       ->  Seq Scan on ex1_t2
+                           ->  Seq Scan on ex1_t4
+(19 rows)
 
 -- now try fallback, and check it produces the same plan as regular search
 RESET lindp.seeds;
@@ -182,20 +178,19 @@ FROM ex1_t1
    Hash Cond: (ex1_t5.id = ex1_t1.id)
    ->  Seq Scan on ex1_t5
    ->  Hash
-         ->  Hash Left Join
-               Hash Cond: (ex1_t1.id = ex1_t4.id)
+         ->  Nested Loop Left Join
+               Join Filter: (ex1_t4.id = ex1_t1.id)
                ->  Hash Join
-                     Hash Cond: (ex1_t2.id = ex1_t3.id)
+                     Hash Cond: (ex1_t1.id = ex1_t2.id)
                      ->  Hash Join
-                           Hash Cond: (ex1_t1.id = ex1_t2.id)
+                           Hash Cond: (ex1_t1.id = ex1_t3.id)
                            ->  Seq Scan on ex1_t1
                            ->  Hash
-                                 ->  Seq Scan on ex1_t2
+                                 ->  Seq Scan on ex1_t3
                      ->  Hash
-                           ->  Seq Scan on ex1_t3
-               ->  Hash
-                     ->  Seq Scan on ex1_t4
-(17 rows)
+                           ->  Seq Scan on ex1_t2
+               ->  Seq Scan on ex1_t4
+(16 rows)
 
 SET lindp.enabled = off;
 EXPLAIN (COSTS OFF)

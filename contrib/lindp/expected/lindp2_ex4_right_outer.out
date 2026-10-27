@@ -52,20 +52,19 @@ FROM ex4_t1
    Hash Cond: (ex4_t5.id = ex4_t1.id)
    ->  Seq Scan on ex4_t5
    ->  Hash
-         ->  Hash Join
-               Hash Cond: (ex4_t2.id = ex4_t4.id)
+         ->  Nested Loop
+               Join Filter: (ex4_t2.id = ex4_t4.id)
                ->  Hash Join
-                     Hash Cond: (ex4_t2.id = ex4_t3.id)
+                     Hash Cond: (ex4_t1.id = ex4_t2.id)
                      ->  Hash Join
-                           Hash Cond: (ex4_t1.id = ex4_t2.id)
+                           Hash Cond: (ex4_t1.id = ex4_t3.id)
                            ->  Seq Scan on ex4_t1
                            ->  Hash
-                                 ->  Seq Scan on ex4_t2
+                                 ->  Seq Scan on ex4_t3
                      ->  Hash
-                           ->  Seq Scan on ex4_t3
-               ->  Hash
-                     ->  Seq Scan on ex4_t4
-(17 rows)
+                           ->  Seq Scan on ex4_t2
+               ->  Seq Scan on ex4_t4
+(16 rows)
 
 -- Show a deterministic slice of the actual result for illustration.
 EXPLAIN (COSTS OFF)
@@ -78,8 +77,8 @@ FROM ex4_t1
     RIGHT JOIN ex4_t5 ON ex4_t5.id = ex4_t1.id
 ORDER BY t5
 LIMIT 5;
-                                QUERY PLAN                                
---------------------------------------------------------------------------
+                                QUERY PLAN                                 
+---------------------------------------------------------------------------
  Limit
    ->  Sort
          Sort Key: ex4_t5.id
@@ -87,19 +86,23 @@ LIMIT 5;
                Hash Cond: (ex4_t5.id = ex4_t1.id)
                ->  Seq Scan on ex4_t5
                ->  Hash
-                     ->  Hash Join
-                           Hash Cond: (ex4_t2.id = ex4_t4.id)
-                           ->  Hash Join
-                                 Hash Cond: (ex4_t2.id = ex4_t3.id)
-                                 ->  Hash Join
-                                       Hash Cond: (ex4_t1.id = ex4_t2.id)
+                     ->  Merge Join
+                           Merge Cond: (ex4_t1.id = ex4_t2.id)
+                           ->  Nested Loop
+                                 Join Filter: (ex4_t1.id = ex4_t3.id)
+                                 ->  Merge Join
+                                       Merge Cond: (ex4_t3.id = ex4_t4.id)
+                                       ->  Sort
+                                             Sort Key: ex4_t3.id
+                                             ->  Seq Scan on ex4_t3
+                                       ->  Sort
+                                             Sort Key: ex4_t4.id
+                                             ->  Seq Scan on ex4_t4
+                                 ->  Materialize
                                        ->  Seq Scan on ex4_t1
-                                       ->  Hash
-                                             ->  Seq Scan on ex4_t2
-                                 ->  Hash
-                                       ->  Seq Scan on ex4_t3
-                           ->  Hash
-                                 ->  Seq Scan on ex4_t4
-(20 rows)
+                           ->  Sort
+                                 Sort Key: ex4_t2.id
+                                 ->  Seq Scan on ex4_t2
+(24 rows)
 
 DROP TABLE ex4_t1, ex4_t2, ex4_t3, ex4_t4, ex4_t5;

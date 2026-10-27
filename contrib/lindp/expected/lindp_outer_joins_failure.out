@@ -55,29 +55,29 @@ FROM (((((t1 FULL JOIN t2 ON t2.y = t1.y)
             FULL JOIN t4 ON t4.x  = t2.x)
             JOIN      t5 ON t5.id = t3.id)
             LEFT JOIN t6 ON t6.x  = t4.x);
-                     QUERY PLAN                     
-----------------------------------------------------
- Hash Join
-   Hash Cond: (t3.id = t5.id)
+                      QUERY PLAN                      
+------------------------------------------------------
+ Hash Left Join
+   Hash Cond: (t4.x = t6.x)
    ->  Hash Left Join
          Hash Cond: (t2.x = t4.x)
          ->  Hash Left Join
-               Hash Cond: (t3.id = t1.id)
-               ->  Seq Scan on t3
-               ->  Hash
-                     ->  Hash Left Join
-                           Hash Cond: (t1.y = t2.y)
-                           ->  Seq Scan on t1
-                           ->  Hash
-                                 ->  Seq Scan on t2
-         ->  Hash
+               Hash Cond: (t1.y = t2.y)
                ->  Hash Left Join
-                     Hash Cond: (t4.x = t6.x)
-                     ->  Seq Scan on t4
+                     Hash Cond: (t3.id = t1.id)
+                     ->  Hash Join
+                           Hash Cond: (t3.id = t5.id)
+                           ->  Seq Scan on t3
+                           ->  Hash
+                                 ->  Seq Scan on t5
                      ->  Hash
-                           ->  Seq Scan on t6
+                           ->  Seq Scan on t1
+               ->  Hash
+                     ->  Seq Scan on t2
+         ->  Hash
+               ->  Seq Scan on t4
    ->  Hash
-         ->  Seq Scan on t5
+         ->  Seq Scan on t6
 (21 rows)
 
 -- Correctness check: the plan produced via the fallback must match the result
@@ -90,29 +90,29 @@ FROM (((((t1 FULL JOIN t2 ON t2.y = t1.y)
             FULL JOIN t4 ON t4.x  = t2.x)
             JOIN      t5 ON t5.id = t3.id)
             LEFT JOIN t6 ON t6.x  = t4.x);
-                     QUERY PLAN                     
-----------------------------------------------------
- Hash Join
-   Hash Cond: (t3.id = t5.id)
+                      QUERY PLAN                      
+------------------------------------------------------
+ Hash Left Join
+   Hash Cond: (t4.x = t6.x)
    ->  Hash Left Join
          Hash Cond: (t2.x = t4.x)
          ->  Hash Left Join
-               Hash Cond: (t3.id = t1.id)
-               ->  Seq Scan on t3
-               ->  Hash
-                     ->  Hash Left Join
-                           Hash Cond: (t1.y = t2.y)
-                           ->  Seq Scan on t1
-                           ->  Hash
-                                 ->  Seq Scan on t2
-         ->  Hash
+               Hash Cond: (t1.y = t2.y)
                ->  Hash Left Join
-                     Hash Cond: (t4.x = t6.x)
-                     ->  Seq Scan on t4
+                     Hash Cond: (t3.id = t1.id)
+                     ->  Hash Join
+                           Hash Cond: (t3.id = t5.id)
+                           ->  Seq Scan on t3
+                           ->  Hash
+                                 ->  Seq Scan on t5
                      ->  Hash
-                           ->  Seq Scan on t6
+                           ->  Seq Scan on t1
+               ->  Hash
+                     ->  Seq Scan on t2
+         ->  Hash
+               ->  Seq Scan on t4
    ->  Hash
-         ->  Seq Scan on t5
+         ->  Seq Scan on t6
 (21 rows)
 
 SET lindp.enabled = off;

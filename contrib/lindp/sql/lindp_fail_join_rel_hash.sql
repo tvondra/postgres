@@ -37,6 +37,9 @@
 -- Note: Query 1 below reproduces the SIGSEGV with 100% default PostgreSQL and
 -- lindp GUC settings (lindp.min_relations = 12, lindp.seeds = 10,
 -- join_collapse_limit = 8, from_collapse_limit = 8).
+--
+-- Fixed by restoring the original root->join_rel_hash in lindp_join_search()
+-- before building the final plan.
 -- ===========================================================================
 
 DROP TABLE IF EXISTS jh_t CASCADE;
@@ -123,8 +126,8 @@ FULL JOIN (
 ) d ON b5.id = d.id;
 
 -- ---------------------------------------------------------------------------
--- Failing query under LinDP++ with all default GUC settings:
--- Crashes the backend with SIGSEGV in hash_search / find_join_rel.
+-- Previously failing query under LinDP++ with all default GUC settings:
+-- Used to crash the backend with SIGSEGV in hash_search / find_join_rel.
 -- ---------------------------------------------------------------------------
 LOAD 'lindp';
 

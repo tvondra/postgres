@@ -48,8 +48,8 @@ FROM (((((( la FULL JOIN lb ON lb.y = la.y)
                FULL JOIN le ON le.y = lb.y)
                JOIN lf ON lf.x = le.x)
                FULL JOIN lg ON lg.y = lf.y);
-                           QUERY PLAN                           
-----------------------------------------------------------------
+                        QUERY PLAN                        
+----------------------------------------------------------
  Hash Full Join
    Hash Cond: (lf.y = lg.y)
    ->  Nested Loop Left Join
@@ -63,14 +63,14 @@ FROM (((((( la FULL JOIN lb ON lb.y = la.y)
                ->  Hash Join
                      Hash Cond: (lc.x = ld.x)
                      ->  Hash Left Join
-                           Hash Cond: (lb.y = la.y)
-                           ->  Seq Scan on lb
+                           Hash Cond: (la.x = lc.x)
+                           ->  Hash Left Join
+                                 Hash Cond: (lb.y = la.y)
+                                 ->  Seq Scan on lb
+                                 ->  Hash
+                                       ->  Seq Scan on la
                            ->  Hash
-                                 ->  Hash Right Join
-                                       Hash Cond: (lc.x = la.x)
-                                       ->  Seq Scan on lc
-                                       ->  Hash
-                                             ->  Seq Scan on la
+                                 ->  Seq Scan on lc
                      ->  Hash
                            ->  Seq Scan on ld
    ->  Hash
@@ -126,8 +126,8 @@ FROM (((((( la FULL JOIN lb ON lb.y = la.y)
                FULL JOIN le ON le.y = lb.y)
                JOIN lf ON lf.x = le.x)
                FULL JOIN lg ON lg.y = lf.y);
-                           QUERY PLAN                           
-----------------------------------------------------------------
+                        QUERY PLAN                        
+----------------------------------------------------------
  Hash Full Join
    Hash Cond: (lf.y = lg.y)
    ->  Nested Loop Left Join
@@ -141,14 +141,14 @@ FROM (((((( la FULL JOIN lb ON lb.y = la.y)
                ->  Hash Join
                      Hash Cond: (lc.x = ld.x)
                      ->  Hash Left Join
-                           Hash Cond: (lb.y = la.y)
-                           ->  Seq Scan on lb
+                           Hash Cond: (la.x = lc.x)
+                           ->  Hash Left Join
+                                 Hash Cond: (lb.y = la.y)
+                                 ->  Seq Scan on lb
+                                 ->  Hash
+                                       ->  Seq Scan on la
                            ->  Hash
-                                 ->  Hash Right Join
-                                       Hash Cond: (lc.x = la.x)
-                                       ->  Seq Scan on lc
-                                       ->  Hash
-                                             ->  Seq Scan on la
+                                 ->  Seq Scan on lc
                      ->  Hash
                            ->  Seq Scan on ld
    ->  Hash

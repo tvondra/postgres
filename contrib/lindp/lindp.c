@@ -15,7 +15,8 @@
  *
  * 3. Run a dynamic programming algorithm, considering only join trees whose
  *	  subtrees cover contiguous ranges of the linearization, and pick the
- *	  best plan over all the linearizations.
+ *	  best plan over all the linearizations.  Linearizations sharing a
+ *	  suffix share the part of the DP state for the suffix.
  *
  * The algorithm is described in these papers:
  *
@@ -47,6 +48,7 @@
 #include <float.h>
 #include <limits.h>
 
+#include "common/int.h"
 #include "fmgr.h"
 #include "lindp.h"
 #include "optimizer/geqo.h"
@@ -59,12 +61,37 @@ PG_MODULE_MAGIC_EXT(
 					.version = PG_VERSION
 );
 
+/* linearization transfer modes (lindp.transfer) */
+typedef enum LinDPTransfer
+{
+	LINDP_TRANSFER_OFF,			/* build each linearization from scratch */
+	LINDP_TRANSFER_BASIC,		/* reuse the suffix shared with the previous
+								 * linearization */
+	LINDP_TRANSFER_SORTED,		/* the same, with linearizations sorted to
+								 * maximize the shared suffixes */
+} LinDPTransfer;
+
+static const struct config_enum_entry lindp_transfer_options[] = {
+	{"off", LINDP_TRANSFER_OFF, false},
+	{"basic", LINDP_TRANSFER_BASIC, false},
+	{"sorted", LINDP_TRANSFER_SORTED, false},
+	{NULL, 0, false}
+};
+
 /* GUC variables */
 static bool lindp_enabled = true;
 static int	lindp_min_relations = 12;
 static int	lindp_max_relations = 100;
+static int	lindp_transfer = LINDP_TRANSFER_SORTED;
 int			lindp_seeds = 10;
 bool		lindp_crossproducts = true;
+
+/* a linearization to build the plan for */
+typedef struct LinDPCandidate
+{
+	int		   *order;			/* the linearization */
+	int			rank;			/* position in the IKKBZ order */
+} LinDPCandidate;
 
 static join_search_hook_type prev_join_search_hook = NULL;
 
@@ -126,6 +153,19 @@ _PG_init(void)
 							 0,
 							 NULL, NULL, NULL);
 
+	DefineCustomEnumVariable("lindp.transfer",
+							 "Sets the linearization transfer mode of LinDP++.",
+							 "With \"basic\", the plans for the relations at the end of a "
+							 "linearization are reused for the next linearization, if it ends "
+							 "with the same relations.  With \"sorted\", the linearizations are "
+							 "also sorted to make the shared ends as long as possible.",
+							 &lindp_transfer,
+							 LINDP_TRANSFER_SORTED,
+							 lindp_transfer_options,
+							 PGC_USERSET,
+							 0,
+							 NULL, NULL, NULL);
+
 	MarkGUCPrefixReserved("lindp");
 
 	prev_join_search_hook = join_search_hook;
@@ -133,48 +173,119 @@ _PG_init(void)
 }
 
 /*
- * lindp_evaluate
- *		Build the plan for a linearization and return its cost, without
- *		leaving the join relations behind.
- *
- * This isolates the join relations the same way geqo_eval does, so that the
- * relations for different linearizations don't get mixed up (the same join
- * relation may be a cell in DP tables of multiple linearizations).
- *
- * The plans are thrown away, and the plan for the best linearization is built
- * once more.
+ * lindp_compare_suffixes
+ *		Compare two linearizations lexicographically on the reversed orders
+ *		(qsort_arg comparator, the argument is the number of relations).
  */
-static void
-lindp_evaluate(PlannerInfo *root, LinDPGraph *g, int *order,
-			   int *disabled_nodes, Cost *cost)
+static int
+lindp_compare_suffixes(const void *a, const void *b, void *arg)
 {
-	MemoryContext mycontext;
-	MemoryContext oldcxt;
-	RelOptInfo *rel;
-	int			savelength;
-	struct HTAB *savehash;
+	const LinDPCandidate *ca = (const LinDPCandidate *) a;
+	const LinDPCandidate *cb = (const LinDPCandidate *) b;
+	int			n = *(int *) arg;
 
-	mycontext = AllocSetContextCreate(CurrentMemoryContext,
-									  "LinDP++ linearization",
-									  ALLOCSET_DEFAULT_SIZES);
-	oldcxt = MemoryContextSwitchTo(mycontext);
+	for (int i = n - 1; i >= 0; i--)
+	{
+		if (ca->order[i] != cb->order[i])
+			return pg_cmp_s32(ca->order[i], cb->order[i]);
+	}
 
-	savelength = list_length(root->join_rel_list);
-	savehash = root->join_rel_hash;
-	Assert(root->join_rel_level == NULL);
+	return 0;
+}
 
-	root->join_rel_hash = NULL;
+/*
+ * lindp_best_linearization
+ *		Build the plan for each linearization, and return the linearization
+ *		with the best plan.
+ *
+ * The plans are built in an isolated DP state, and discarded before
+ * returning, so that the join relations for different linearizations don't
+ * get mixed up (the same join relation may be a cell in DP tables of
+ * multiple linearizations).  This is the same isolation geqo_eval does for
+ * each join order.  The caller has to build the plan for the returned
+ * linearization again.
+ *
+ * With the linearization transfer (paper [3], Sec. 4.6), the DP state of a
+ * linearization is reused for the next one: the rows of the DP table for
+ * the suffix shared with the previous linearization are not computed again
+ * (see linearized_dp).  With lindp.transfer = basic, the linearizations are
+ * processed in the IKKBZ order (by the cost of the left-deep plan), with
+ * lindp.transfer = sorted they are sorted lexicographically on the reversed
+ * orders, which maximizes the shared suffixes of consecutive linearizations
+ * (paper [3]: optimal transfer order)).
+ *
+ * The order of the linearizations does not affect the result: plans with
+ * the same cost are ordered by the IKKBZ order of their linearizations, so
+ * the result is always the first linearization (in the IKKBZ order) with
+ * the cheapest plan.
+ */
+static int *
+lindp_best_linearization(PlannerInfo *root, LinDPGraph *g, List *orders)
+{
+	int			n = g->nnodes;
+	int			ncandidates = list_length(orders);
+	LinDPCandidate *candidates = palloc_array(LinDPCandidate, ncandidates);
+	LinDPCandidate *best = NULL;
+	int			best_disabled_nodes = INT_MAX;
+	Cost		best_cost = DBL_MAX;
+	int		   *prev = NULL;
+	LinDPState *dp;
+	ListCell   *lc;
 
-	rel = linearized_dp(root, g, order);
+	foreach(lc, orders)
+	{
+		LinDPCandidate *candidate = &candidates[foreach_current_index(lc)];
 
-	*disabled_nodes = rel->cheapest_total_path->disabled_nodes;
-	*cost = rel->cheapest_total_path->total_cost;
+		candidate->order = (int *) lfirst(lc);
+		candidate->rank = foreach_current_index(lc);
+	}
 
-	root->join_rel_list = list_truncate(root->join_rel_list, savelength);
-	root->join_rel_hash = savehash;
+	if (lindp_transfer == LINDP_TRANSFER_SORTED)
+		qsort_arg(candidates, ncandidates, sizeof(LinDPCandidate),
+				  lindp_compare_suffixes, &n);
 
-	MemoryContextSwitchTo(oldcxt);
-	MemoryContextDelete(mycontext);
+	dp = lindp_dp_create(root, g, true);
+
+	for (int c = 0; c < ncandidates; c++)
+	{
+		LinDPCandidate *candidate = &candidates[c];
+		int		   *order = candidate->order;
+		int			p = n;
+		RelOptInfo *rel;
+		Path	   *path;
+
+		/* the position starting from which the linearizations coincide */
+		if (prev != NULL && lindp_transfer != LINDP_TRANSFER_OFF)
+		{
+			while (p > 0 && order[p - 1] == prev[p - 1])
+				p--;
+		}
+
+		rel = linearized_dp(dp, order, p);
+		path = rel->cheapest_total_path;
+
+		elog(DEBUG2, "LinDP++ linearization %d: cost %g (%d disabled nodes), %d of %d rows reused",
+			 candidate->rank, path->total_cost, path->disabled_nodes,
+			 n - p, n);
+
+		if (best == NULL ||
+			path->disabled_nodes < best_disabled_nodes ||
+			(path->disabled_nodes == best_disabled_nodes &&
+			 (path->total_cost < best_cost ||
+			  (path->total_cost == best_cost &&
+			   candidate->rank < best->rank))))
+		{
+			best = candidate;
+			best_disabled_nodes = path->disabled_nodes;
+			best_cost = path->total_cost;
+		}
+
+		prev = order;
+	}
+
+	lindp_dp_destroy(dp);
+
+	return best->order;
 }
 
 /*
@@ -202,11 +313,9 @@ lindp_join_search(PlannerInfo *root, int levels_needed, List *initial_rels)
 	struct HTAB *savehash;
 	LinDPGraph *g;
 	List	   *orders;
-	int		   *best_order = NULL;
-	int			best_disabled_nodes = INT_MAX;
-	Cost		best_cost = DBL_MAX;
+	int		   *best_order;
+	LinDPState *dp;
 	RelOptInfo *result;
-	ListCell   *lc;
 
 	if (!lindp_enabled ||
 		levels_needed < lindp_min_relations ||
@@ -234,7 +343,7 @@ lindp_join_search(PlannerInfo *root, int levels_needed, List *initial_rels)
 	 * original hash table (if any), and put it back before building the final
 	 * plan (a new one gets built in the planner's context, if needed). Until
 	 * then no join relations are added to join_rel_list (the linearizations
-	 * are evaluated in isolation, see lindp_evaluate).
+	 * are evaluated in isolation, see lindp_dp_create).
 	 */
 	savehash = root->join_rel_hash;
 
@@ -245,40 +354,21 @@ lindp_join_search(PlannerInfo *root, int levels_needed, List *initial_rels)
 	/* O = IKKBZ(Q') */
 	orders = lindp_linearizations(g, lindp_seeds);
 
-	/*
-	 * Pick the linearization with the best plan, comparing the disabled nodes
-	 * first (as add_path does).  Ties go to the linearization with the lower
-	 * IKKBZ cost.
-	 */
+	/* pick the linearization with the best plan */
 	if (list_length(orders) == 1)
 		best_order = (int *) linitial(orders);
 	else
-	{
-		foreach(lc, orders)
-		{
-			int		   *order = (int *) lfirst(lc);
-			int			disabled_nodes;
-			Cost		cost;
-
-			lindp_evaluate(root, g, order, &disabled_nodes, &cost);
-
-			if (best_order == NULL ||
-				disabled_nodes < best_disabled_nodes ||
-				(disabled_nodes == best_disabled_nodes && cost < best_cost))
-			{
-				best_order = order;
-				best_disabled_nodes = disabled_nodes;
-				best_cost = cost;
-			}
-		}
-	}
+		best_order = lindp_best_linearization(root, g, orders);
 
 	/* build the final plan in the planner's memory context */
+	root->join_rel_hash = savehash;
+	dp = lindp_dp_create(root, g, false);
+
 	MemoryContextSwitchTo(oldcxt);
 
-	root->join_rel_hash = savehash;
-	result = linearized_dp(root, g, best_order);
+	result = linearized_dp(dp, best_order, g->nnodes);
 
+	lindp_dp_destroy(dp);
 	MemoryContextDelete(lindp_context);
 
 	return result;

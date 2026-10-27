@@ -122,6 +122,9 @@ lindp_get_edge(LinDPGraph *g, int i)
 	return (LinDPEdge *) list_nth(g->edges, i);
 }
 
+/* state of the linearized DP (lindp_dp.c) */
+typedef struct LinDPState LinDPState;
+
 /* GUC variables (lindp.c) */
 extern int	lindp_seeds;
 extern bool lindp_crossproducts;
@@ -135,7 +138,9 @@ extern char *lindp_nodes_to_string(LinDPGraph *g, Bitmapset *nodes);
 extern List *lindp_linearizations(LinDPGraph *g, int nseeds);
 
 /* lindp_dp.c */
-extern RelOptInfo *linearized_dp(PlannerInfo *root, LinDPGraph *g,
-								 int *order);
+extern LinDPState *lindp_dp_create(PlannerInfo *root, LinDPGraph *g,
+								   bool isolate);
+extern RelOptInfo *linearized_dp(LinDPState *dp, int *order, int p);
+extern void lindp_dp_destroy(LinDPState *dp);
 
 #endif							/* LINDP_H */

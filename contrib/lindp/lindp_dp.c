@@ -24,6 +24,7 @@
 #include "miscadmin.h"
 #include "optimizer/pathnode.h"
 #include "optimizer/paths.h"
+#include "utils/memutils.h"
 
 /* positions of the sides of an edge in the linearization */
 typedef struct LinDPEdgeSpan
@@ -133,10 +134,152 @@ lindp_order_to_string(int *order, int n)
 	return buf.data;
 }
 
+
 /* connectivity of a range of the linearization (paper [3]: v[i][j]) */
 #define LINDP_NOT_COMPUTED		0
 #define LINDP_CONNECTED			1
 #define LINDP_NOT_CONNECTED		2
+
+/*
+ * State of the linearized DP: the DP table for the current linearization,
+ * and the auxiliary arrays.
+ *
+ * In an isolated state, the join relations for each row of the DP table
+ * (the ranges [i, j] starting at the same position i) are built in a
+ * separate memory context, and the state can be used for any number of
+ * linearizations.  When moving to the next linearization, the rows that
+ * remain valid are reused (linearization transfer), and the other rows are
+ * discarded, the same way geqo_eval discards the join relations built for
+ * a join order.
+ */
+struct LinDPState
+{
+	PlannerInfo *root;
+	LinDPGraph *g;
+	int			n;				/* |V| */
+	int		   *order;			/* the linearization, position -> node */
+	int		   *pos;			/* node -> position in the linearization */
+	RelOptInfo **T;				/* the DP table */
+	char	   *v;				/* connectivity of the ranges */
+	int			nspans;
+	LinDPEdgeSpan *spans;		/* positions of the edges */
+	bool		computed;		/* does T hold a linearization? */
+
+	/* isolation of the rows (isolated states only) */
+	MemoryContext context;		/* parent of the row contexts */
+	MemoryContext *rowcxt;		/* memory context of each row */
+	int		   *rowstart;		/* join_rel_list length before each row */
+	int			savelength;		/* join_rel_list length on creation */
+	struct HTAB *savehash;		/* join_rel_hash on creation */
+};
+
+/* cells of the DP tables (using local variables T, v and n) */
+#define CELL(i, j)	T[(i) * n + (j)]
+#define V(i, j)		v[(i) * n + (j)]
+
+/*
+ * lindp_dp_create
+ *		Create the state of the linearized DP for a query graph.
+ *
+ * In a state that is not isolated, the join relations are built in the
+ * memory context linearized_dp is called in, and remain registered in the
+ * planner, so the state can be used for a single linearization only.  In
+ * an isolated state, the join relations are built in temporary memory
+ * contexts, and discarded when no longer needed (lindp_dp_destroy discards
+ * all of them), so the state can be used for any number of linearizations.
+ */
+LinDPState *
+lindp_dp_create(PlannerInfo *root, LinDPGraph *g, bool isolate)
+{
+	LinDPState *dp = palloc0_object(LinDPState);
+	int			n = g->nnodes;
+
+	dp->root = root;
+	dp->g = g;
+	dp->n = n;
+	dp->order = palloc_array(int, n);
+	dp->pos = palloc_array(int, n);
+	dp->T = palloc0_array(RelOptInfo *, n * n);
+	dp->v = palloc0_array(char, n * n);
+	dp->nspans = list_length(g->edges);
+	dp->spans = palloc_array(LinDPEdgeSpan, dp->nspans);
+	dp->computed = false;
+
+	if (isolate)
+	{
+		dp->context = AllocSetContextCreate(CurrentMemoryContext,
+											"LinDP++ linearizations",
+											ALLOCSET_DEFAULT_SIZES);
+		dp->rowcxt = palloc0_array(MemoryContext, n);
+		dp->rowstart = palloc_array(int, n);
+
+		/*
+		 * Same as geqo_eval: remember the length of join_rel_list, so that
+		 * the new join relations (appended at the end) can be removed, and
+		 * don't add them to the caller's hash table (a new one gets built
+		 * locally, if needed).
+		 */
+		dp->savelength = list_length(root->join_rel_list);
+		dp->savehash = root->join_rel_hash;
+		Assert(root->join_rel_level == NULL);
+
+		root->join_rel_hash = NULL;
+	}
+
+	return dp;
+}
+
+/*
+ * lindp_dp_discard
+ *		Discard the rows of the DP table for positions before p.
+ *
+ * The rows are computed in the order n - 1 ... 0, so the join relations for
+ * the rows p - 1 ... 0 are at the end of join_rel_list, starting at the
+ * length of the list before row p - 1 was computed.  Those join relations
+ * are removed from the list, and freed with the memory contexts of the
+ * rows.  When join_rel_list was empty on creation, the list itself is
+ * allocated in the memory context of the first row adding a join relation
+ * (all of a List is kept in the memory context of the List header), but
+ * discarding that row truncates the list to be empty.
+ *
+ * The remaining rows don't reference the discarded ones (a range [i, j] is
+ * joined from ranges starting at position i or later), so they remain
+ * valid.  The planner may attach data to the input relations of a join
+ * (e.g. when proving an input relation empty, or making it unique for a
+ * semijoin), but it allocates the data in the memory context of the input
+ * relation, as needed for base relations in GEQO.
+ */
+static void
+lindp_dp_discard(LinDPState *dp, int p)
+{
+	PlannerInfo *root = dp->root;
+	RelOptInfo **T = dp->T;
+	char	   *v = dp->v;
+	int			n = dp->n;
+
+	if (!dp->computed || p == 0)
+		return;
+
+	Assert(dp->context != NULL);
+
+	root->join_rel_list = list_truncate(root->join_rel_list,
+										dp->rowstart[p - 1]);
+
+	/* the hash table may be in a discarded row, so build a new one */
+	root->join_rel_hash = NULL;
+
+	for (int i = 0; i < p; i++)
+	{
+		MemoryContextDelete(dp->rowcxt[i]);
+		dp->rowcxt[i] = NULL;
+
+		for (int j = i; j < n; j++)
+		{
+			CELL(i, j) = NULL;
+			V(i, j) = LINDP_NOT_COMPUTED;
+		}
+	}
+}
 
 /*
  * linearized_dp
@@ -203,9 +346,15 @@ lindp_order_to_string(int *order, int n)
  * of the iteration for k = j (or at the end of the row), and that's when we
  * finalize the join relation.
  *
- * The join relations are registered in the planner (join_rel_list), so the
- * caller has to make sure relations built for different linearizations do
- * not get mixed up.
+ * Consecutive linearizations often share a suffix, and the rows of the DP
+ * table for the positions in the shared suffix depend only on the relations
+ * in the suffix.  So when the linearization coincides with the previous one
+ * (computed in the same isolated state) starting at position p, the rows
+ * p ... n - 1 of the DP table are reused, and only the rows p − 1 ... 0 are
+ * discarded and computed again, i.e. the outer loop starts at p − 1 instead
+ * of n − 1 (paper [3], Sec. 4.6: linearization transfer).  This includes
+ * the connectivity v[i, j], which is reset for the discarded rows only.
+ * Without the transfer (and for the first linearization), p is n.
  *
  * This differs from [1], where a cell holds a single plan.  Here the size
  * estimates and the costs come from the planner, and the cells keep all the
@@ -215,39 +364,64 @@ lindp_order_to_string(int *order, int n)
  * typo for R = T[i + j, i + s − 1].
  */
 RelOptInfo *
-linearized_dp(PlannerInfo *root, LinDPGraph *g, int *order)
+linearized_dp(LinDPState *dp, int *order, int p)
 {
-	int			n = g->nnodes;
-	RelOptInfo **T = palloc0_array(RelOptInfo *, n * n);
-	char	   *v = palloc0_array(char, n * n);
-	int		   *pos = palloc_array(int, n);
-	int			nspans = list_length(g->edges);
-	LinDPEdgeSpan *spans = palloc_array(LinDPEdgeSpan, nspans);
+	PlannerInfo *root = dp->root;
+	LinDPGraph *g = dp->g;
+	int			n = dp->n;
+	RelOptInfo **T = dp->T;
+	char	   *v = dp->v;
+	LinDPEdgeSpan *spans = dp->spans;
+	int			nspans = dp->nspans;
 	RelOptInfo *result;
 	ListCell   *lc;
 
-#define CELL(i, j)	T[(i) * n + (j)]
-#define V(i, j)		v[(i) * n + (j)]
+	/* only an isolated state can be reused for another linearization */
+	Assert(p >= 0 && p <= n);
+	Assert(p == n || dp->computed);
+	Assert(!dp->computed || dp->context != NULL);
 
-	for (int i = 0; i < n; i++)
-		pos[order[i]] = i;
+#ifdef USE_ASSERT_CHECKING
+	/* the linearizations have to coincide starting at position p */
+	for (int i = p; i < n; i++)
+		Assert(order[i] == dp->order[i]);
+#endif
+
+	lindp_dp_discard(dp, p);
+
+	/* T[i, i] = vi */
+	for (int i = 0; i < p; i++)
+	{
+		dp->order[i] = order[i];
+		dp->pos[order[i]] = i;
+		CELL(i, i) = g->rels[order[i]];
+	}
 
 	foreach(lc, g->edges)
 	{
 		LinDPEdge  *edge = (LinDPEdge *) lfirst(lc);
 		LinDPEdgeSpan *span = &spans[foreach_current_index(lc)];
 
-		lindp_nodes_span(edge->left, pos, &span->left_min, &span->left_max);
-		lindp_nodes_span(edge->right, pos, &span->right_min,
+		lindp_nodes_span(edge->left, dp->pos, &span->left_min,
+						 &span->left_max);
+		lindp_nodes_span(edge->right, dp->pos, &span->right_min,
 						 &span->right_max);
 	}
 
-	/* T[i, i] = vi */
-	for (int i = 0; i < n; i++)
-		CELL(i, i) = g->rels[order[i]];
-
-	for (int i = n - 1; i >= 0; i--)
+	for (int i = p - 1; i >= 0; i--)
 	{
+		MemoryContext oldcxt = NULL;
+
+		/* in an isolated state, each row has a separate memory context */
+		if (dp->context != NULL)
+		{
+			dp->rowstart[i] = list_length(root->join_rel_list);
+			dp->rowcxt[i] = AllocSetContextCreate(dp->context,
+												  "LinDP++ row",
+												  ALLOCSET_DEFAULT_SIZES);
+			oldcxt = MemoryContextSwitchTo(dp->rowcxt[i]);
+		}
+
 		for (int k = i; k < n - 1; k++)
 		{
 			RelOptInfo *L = CELL(i, k);
@@ -289,7 +463,12 @@ linearized_dp(PlannerInfo *root, LinDPGraph *g, int *order)
 		/* all splits of [i, n - 1] were considered */
 		if (i < n - 1 && CELL(i, n - 1) != NULL)
 			lindp_finalize_rel(root, CELL(i, n - 1));
+
+		if (dp->context != NULL)
+			MemoryContextSwitchTo(oldcxt);
 	}
+
+	dp->computed = true;
 
 	result = CELL(0, n - 1);
 
@@ -297,10 +476,37 @@ linearized_dp(PlannerInfo *root, LinDPGraph *g, int *order)
 		lindp_failure("LinDP++: no valid join tree for linearization %s",
 					  lindp_order_to_string(order, n));
 
-	pfree(T);
-	pfree(v);
-	pfree(pos);
-	pfree(spans);
-
 	return result;
+}
+
+/*
+ * lindp_dp_destroy
+ *		Release the state of the linearized DP.
+ *
+ * For an isolated state, this discards all the join relations built for
+ * the linearizations, and restores join_rel_list and join_rel_hash.  The
+ * join relations of a state that is not isolated remain in the planner.
+ */
+void
+lindp_dp_destroy(LinDPState *dp)
+{
+	if (dp->context != NULL)
+	{
+		PlannerInfo *root = dp->root;
+
+		root->join_rel_list = list_truncate(root->join_rel_list,
+											dp->savelength);
+		root->join_rel_hash = dp->savehash;
+
+		MemoryContextDelete(dp->context);
+		pfree(dp->rowcxt);
+		pfree(dp->rowstart);
+	}
+
+	pfree(dp->order);
+	pfree(dp->pos);
+	pfree(dp->T);
+	pfree(dp->v);
+	pfree(dp->spans);
+	pfree(dp);
 }

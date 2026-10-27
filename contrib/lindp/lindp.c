@@ -83,6 +83,7 @@ static bool lindp_enabled = true;
 static int	lindp_min_relations = 12;
 static int	lindp_max_relations = 100;
 static int	lindp_transfer = LINDP_TRANSFER_SORTED;
+static bool lindp_adaptive_dp = true;
 int			lindp_seeds = 10;
 bool		lindp_crossproducts = true;
 
@@ -166,6 +167,16 @@ _PG_init(void)
 							 0,
 							 NULL, NULL, NULL);
 
+	DefineCustomBoolVariable("lindp.adaptive_dp",
+							 "Enables the adaptive dynamic programming of LinDP++.",
+							 "Considers only the ranges of a linearization with a connected "
+							 "query graph, instead of all the ranges.",
+							 &lindp_adaptive_dp,
+							 true,
+							 PGC_USERSET,
+							 0,
+							 NULL, NULL, NULL);
+
 	MarkGUCPrefixReserved("lindp");
 
 	prev_join_search_hook = join_search_hook;
@@ -244,7 +255,7 @@ lindp_best_linearization(PlannerInfo *root, LinDPGraph *g, List *orders)
 		qsort_arg(candidates, ncandidates, sizeof(LinDPCandidate),
 				  lindp_compare_suffixes, &n);
 
-	dp = lindp_dp_create(root, g, true);
+	dp = lindp_dp_create(root, g, true, lindp_adaptive_dp);
 
 	for (int c = 0; c < ncandidates; c++)
 	{
@@ -362,7 +373,7 @@ lindp_join_search(PlannerInfo *root, int levels_needed, List *initial_rels)
 
 	/* build the final plan in the planner's memory context */
 	root->join_rel_hash = savehash;
-	dp = lindp_dp_create(root, g, false);
+	dp = lindp_dp_create(root, g, false, lindp_adaptive_dp);
 
 	MemoryContextSwitchTo(oldcxt);
 

@@ -29,6 +29,7 @@ tests += {
       'lindp_crossproducts',
       'lindp_connectivity',
       'lindp_transfer',
+      'lindp_adaptive',
       'lindp_antijoin',
       'lindp_failure',
       'lindp_fail_degenerate_join',

@@ -139,7 +139,7 @@ extern List *lindp_linearizations(LinDPGraph *g, int nseeds);
 
 /* lindp_dp.c */
 extern LinDPState *lindp_dp_create(PlannerInfo *root, LinDPGraph *g,
-								   bool isolate);
+								   bool isolate, bool adaptive);
 extern RelOptInfo *linearized_dp(LinDPState *dp, int *order, int p);
 extern void lindp_dp_destroy(LinDPState *dp);
 

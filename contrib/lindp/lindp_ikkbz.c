@@ -28,6 +28,11 @@
  *		C(S1 S2) = C(S1) + T(S1) * C(S2)
  *		rank(S) = (T(S) - 1) / C(S)
  *
+ * If the spanning tree has simple edges only, the linearizations for all the
+ * start relations are not computed independently.  Instead, the
+ * linearization for a start relation is derived from the linearization for
+ * a neighbor, by rotating the edge between them (paper [3], Sec. 3.2).
+ *
  *
  * Copyright (c) 2026, PostgreSQL Global Development Group
  *
@@ -38,6 +43,7 @@
 #include "postgres.h"
 
 #include <float.h>
+#include <math.h>
 
 #include "lib/stringinfo.h"
 #include "lindp.h"
@@ -105,13 +111,43 @@ static IkkbzNode *ikkbz_precedence(IkkbzContext *ctx, Bitmapset *I,
 								   LinDPEdge *edge, Bitmapset *path);
 
 /*
+ * ikkbz_compute_rank
+ *		Rank of a chain element with the given T and C, (T - 1) / C.
+ */
+static inline double
+ikkbz_compute_rank(double T, double C)
+{
+	return (T - 1.0) / Max(C, DBL_MIN);
+}
+
+/*
  * ikkbz_rank
- *		Rank of a chain element, (T - 1) / C.
+ *		Rank of a chain element.
  */
 static double
 ikkbz_rank(IkkbzItem *item)
 {
-	return (item->T - 1.0) / Max(item->C, DBL_MIN);
+	return ikkbz_compute_rank(item->T, item->C);
+}
+
+/*
+ * ikkbz_combine_costs
+ *		Turn T and C of a sequence S1 into T and C of the sequence S1 S2,
+ *		given T2 and C2 of the sequence S2.
+ *
+ *		T(S1 S2) = T(S1) * T(S2)
+ *		C(S1 S2) = C(S1) + T(S1) * C(S2)
+ *
+ * All the costs are computed by this function.  It's not inlined, so that
+ * the results are exactly the same no matter where they're computed (a
+ * compiler might fuse the multiplication and the addition at some call
+ * sites but not at others), see ikkbz_rotate.
+ */
+static pg_noinline void
+ikkbz_combine_costs(double *T, double *C, double T2, double C2)
+{
+	*C = *C + *T * C2;
+	*T = *T * T2;
 }
 
 /*
@@ -143,8 +179,9 @@ ikkbz_combine(IkkbzItem *a, IkkbzItem *b)
 	item->nodes = list_concat_copy(a->nodes, b->nodes);
 	item->members = bms_union(a->members, b->members);
 	item->units = list_concat(ikkbz_units(a), ikkbz_units(b));
-	item->T = a->T * b->T;
-	item->C = a->C + a->T * b->C;
+	item->T = a->T;
+	item->C = a->C;
+	ikkbz_combine_costs(&item->T, &item->C, b->T, b->C);
 	item->partial = a->partial;
 	item->requires = bms_union(a->requires,
 							   bms_difference(b->requires, a->members));
@@ -380,8 +417,7 @@ ikkbz_chain_cost(List *chain)
 	{
 		IkkbzItem  *item = (IkkbzItem *) lfirst(lc);
 
-		C += T * item->C;
-		T *= item->T;
+		ikkbz_combine_costs(&T, &C, item->T, item->C);
 	}
 
 	return root->T * C;
@@ -802,14 +838,616 @@ ikkbz_compare_linearizations(const void *a, const void *b)
 }
 
 /*
+ * ikkbz_linearize_start
+ *		Linearize the query graph for the start relation s.
+ *
+ * IKKBZ-precedence(Q, ∅, {s}, ∅) builds the precedence graph rooted in s,
+ * which is then turned into a chain.
+ */
+static void
+ikkbz_linearize_start(IkkbzContext *ctx, int s, IkkbzLinearization *lin)
+{
+	IkkbzNode  *Pv;
+	List	   *chain;
+
+	ctx->marked = NULL;
+	Pv = ikkbz_precedence(ctx, NULL, bms_make_singleton(s), NULL, NULL, NULL);
+	chain = ikkbz_linearize(Pv);
+
+	lin->start = s;
+	lin->order = ikkbz_chain_order(ctx, chain);
+	lin->cost = ikkbz_chain_cost(chain);
+}
+
+/*
+ * Re-rooting the precedence graph (paper [3], Sec. 3.2)
+ *
+ * If the spanning tree has simple edges only, the linearization for the
+ * first relation is computed by the usual bottom-up steps, and then the
+ * linearization for each neighbor c of a start relation r is derived from
+ * the linearization for r, by rotating the edge {r, c} (which promotes c to
+ * the root of the precedence graph).  That takes O(n) time for each start
+ * relation, instead of O(n^2) for building and linearizing the precedence
+ * graph from scratch.
+ *
+ * With simple edges only, each element of a normalized chain is headed by a
+ * relation v: it is v alone, or v combined with the first elements of the
+ * merged chains of the children of v (absorbed by IKKBZ-normalize, as their
+ * rank is lower).  The merged chains are sorted by rank, so no other
+ * elements get combined.  So each relation stores the element it heads (T
+ * and C of the element, and the heads of the elements it absorbed, in
+ * order), and chains are arrays of the heads of their elements.  The element
+ * headed by a relation depends on the parent of the relation, so these are
+ * the elements of the precedence graph for the current start relation.
+ *
+ * The chains are merged and normalized exactly like ikkbz_merge_components
+ * and ikkbz_normalize do it, so the linearizations are exactly the same as
+ * when computed from scratch, as long as all the ranks are comparable.  If
+ * some rank is not a number (after an overflow), the linearizations are
+ * computed from scratch instead.
+ */
+typedef struct IkkbzTreeNode
+{
+	double		T;				/* T of the element headed by the relation */
+	double		C;				/* C of the element */
+	int		   *absorbed;		/* heads of the elements it absorbed */
+	int			nabsorbed;
+} IkkbzTreeNode;
+
+typedef struct IkkbzTree
+{
+	IkkbzContext *ctx;
+	int			nnodes;
+	int		   *left;			/* edge -> its relation in U */
+	int		   *right;			/* edge -> its relation in W */
+	int		   *nadj;			/* relation -> number of its edges */
+	int		  **adj;			/* relation -> its edges, in the edge order */
+	IkkbzTreeNode *nodes;		/* relation -> the element it heads */
+	int		   *label;			/* relation -> first edge on the path to it */
+	int		   *via;			/* relation -> last edge on the path to it */
+	int		   *queue;			/* relations to label */
+	IkkbzLinearization *lins;	/* start relation -> linearization */
+	bool		nan;			/* found a rank that's not a number? */
+} IkkbzTree;
+
+/*
+ * ikkbz_tree_other
+ *		The relation at the other end of the edge e than relation v.
+ */
+static inline int
+ikkbz_tree_other(IkkbzTree *tree, int e, int v)
+{
+	return (tree->left[e] == v) ? tree->right[e] : tree->left[e];
+}
+
+/*
+ * ikkbz_tree_rank
+ *		Rank of the element headed by relation v.
+ */
+static inline double
+ikkbz_tree_rank(IkkbzTree *tree, int v)
+{
+	return ikkbz_compute_rank(tree->nodes[v].T, tree->nodes[v].C);
+}
+
+/*
+ * ikkbz_tree_label
+ *		Label each relation with the first edge on the path to it from the
+ *		relation c (-1 for c itself).
+ *
+ * Returns the number of relations reached, or -1 if there's a cycle.
+ */
+static int
+ikkbz_tree_label(IkkbzTree *tree, int c)
+{
+	int			head = 0;
+	int			tail = 0;
+
+	/* -2 means the relation was not reached yet */
+	for (int v = 0; v < tree->nnodes; v++)
+		tree->via[v] = -2;
+
+	tree->label[c] = -1;
+	tree->via[c] = -1;
+	tree->queue[tail++] = c;
+
+	while (head < tail)
+	{
+		int			v = tree->queue[head++];
+
+		for (int i = 0; i < tree->nadj[v]; i++)
+		{
+			int			e = tree->adj[v][i];
+			int			w = ikkbz_tree_other(tree, e, v);
+
+			if (e == tree->via[v])
+				continue;
+
+			if (tree->via[w] != -2)
+				return -1;
+
+			tree->label[w] = (v == c) ? e : tree->label[v];
+			tree->via[w] = e;
+			tree->queue[tail++] = w;
+		}
+	}
+
+	return tail;
+}
+
+/*
+ * ikkbz_tree_create
+ *		Prepare re-rooting of the spanning tree, or return NULL if it's not
+ *		a tree of simple edges.
+ *
+ * The spanning tree may contain hyperedges, and edges of special joins and
+ * lateral references closing a cycle.
+ */
+static IkkbzTree *
+ikkbz_tree_create(IkkbzContext *ctx)
+{
+	int			n = ctx->graph->nnodes;
+	IkkbzTree  *tree;
+
+	if (ctx->nedges != n - 1)
+		return NULL;
+
+	for (int i = 0; i < ctx->nedges; i++)
+	{
+		if (!lindp_edge_is_simple(ctx->edges[i]))
+			return NULL;
+	}
+
+	tree = palloc0_object(IkkbzTree);
+	tree->ctx = ctx;
+	tree->nnodes = n;
+	tree->left = palloc_array(int, ctx->nedges);
+	tree->right = palloc_array(int, ctx->nedges);
+	tree->nadj = palloc0_array(int, n);
+	tree->adj = palloc_array(int *, n);
+	tree->nodes = palloc0_array(IkkbzTreeNode, n);
+	tree->label = palloc_array(int, n);
+	tree->via = palloc_array(int, n);
+	tree->queue = palloc_array(int, n);
+	tree->lins = palloc_array(IkkbzLinearization, n);
+
+	for (int i = 0; i < ctx->nedges; i++)
+	{
+		tree->left[i] = bms_singleton_member(ctx->edges[i]->left);
+		tree->right[i] = bms_singleton_member(ctx->edges[i]->right);
+		tree->nadj[tree->left[i]]++;
+		tree->nadj[tree->right[i]]++;
+	}
+
+	for (int v = 0; v < n; v++)
+	{
+		tree->adj[v] = palloc_array(int, tree->nadj[v]);
+		tree->nadj[v] = 0;
+	}
+
+	for (int i = 0; i < ctx->nedges; i++)
+	{
+		tree->adj[tree->left[i]][tree->nadj[tree->left[i]]++] = i;
+		tree->adj[tree->right[i]][tree->nadj[tree->right[i]]++] = i;
+	}
+
+	/* n - 1 edges reaching all the relations without a cycle */
+	if (ikkbz_tree_label(tree, 0) != n)
+		return NULL;
+
+	return tree;
+}
+
+/*
+ * ikkbz_tree_normalize
+ *		Normalize the chain of relation v, reached over the edge e, i.e. v
+ *		followed by the merged chains of its children (IKKBZ-normalize).
+ *
+ * The merged chains are sorted by rank, so only their first elements may be
+ * combined (with v), as long as the rank of v is higher.  Returns the
+ * normalized chain.
+ */
+static int *
+ikkbz_tree_normalize(IkkbzTree *tree, int v, int e, int *merged, int len,
+					 int *newlen)
+{
+	IkkbzTreeNode *node = &tree->nodes[v];
+	int			k = 0;
+	int		   *chain;
+
+	/* the edge is traversed forward if the parent is in U */
+	node->T = ikkbz_join_factor(tree->ctx->edges[e], tree->left[e] != v,
+								tree->ctx->graph->card[v]);
+	node->C = node->T;
+
+	for (;;)
+	{
+		double		rank = ikkbz_tree_rank(tree, v);
+
+		if (isnan(rank))
+			tree->nan = true;
+
+		if (k >= len || rank <= ikkbz_tree_rank(tree, merged[k]))
+			break;
+
+		ikkbz_combine_costs(&node->T, &node->C,
+							tree->nodes[merged[k]].T,
+							tree->nodes[merged[k]].C);
+		k++;
+	}
+
+	node->absorbed = merged;
+	node->nabsorbed = k;
+
+	chain = palloc_array(int, len - k + 1);
+	chain[0] = v;
+	memcpy(&chain[1], &merged[k], sizeof(int) * (len - k));
+	*newlen = len - k + 1;
+
+	return chain;
+}
+
+/*
+ * ikkbz_tree_merge
+ *		Merge normalized chains by rank.
+ *
+ * The chains are given in the order of the edges leading to them, and the
+ * elements with the same rank are merged in that order, just like in
+ * ikkbz_merge_components.
+ */
+static int *
+ikkbz_tree_merge(IkkbzTree *tree, int **chains, int *lens, int nchains,
+				 int *len)
+{
+	int		   *pos = palloc0_array(int, nchains);
+	int		   *merged;
+	int			total = 0;
+
+	for (int c = 0; c < nchains; c++)
+		total += lens[c];
+
+	merged = palloc_array(int, total);
+
+	for (int i = 0; i < total; i++)
+	{
+		int			best = -1;
+
+		for (int c = 0; c < nchains; c++)
+		{
+			if (pos[c] >= lens[c])
+				continue;
+
+			if (best < 0 ||
+				ikkbz_tree_rank(tree, chains[c][pos[c]]) <
+				ikkbz_tree_rank(tree, chains[best][pos[best]]))
+				best = c;
+		}
+
+		merged[i] = chains[best][pos[best]++];
+	}
+
+	pfree(pos);
+	*len = total;
+
+	return merged;
+}
+
+/*
+ * ikkbz_build_chain
+ *		Linearize the subtree of the precedence graph rooted in relation v,
+ *		reached over the edge e (-1 for the root of the precedence graph).
+ *
+ * Returns the normalized chain of v, or the merged chains of the children
+ * for the root (which is not normalized).
+ */
+static int *
+ikkbz_build_chain(IkkbzTree *tree, int v, int e, int *len)
+{
+	int		  **chains = palloc_array(int *, tree->nadj[v]);
+	int		   *lens = palloc_array(int, tree->nadj[v]);
+	int			nchains = 0;
+	int		   *merged;
+	int			nmerged;
+
+	check_stack_depth();
+
+	for (int i = 0; i < tree->nadj[v]; i++)
+	{
+		int			f = tree->adj[v][i];
+
+		if (f == e)
+			continue;
+
+		chains[nchains] = ikkbz_build_chain(tree, ikkbz_tree_other(tree, f, v),
+											f, &lens[nchains]);
+		nchains++;
+	}
+
+	merged = ikkbz_tree_merge(tree, chains, lens, nchains, &nmerged);
+
+	if (e < 0)
+	{
+		*len = nmerged;
+		return merged;
+	}
+
+	return ikkbz_tree_normalize(tree, v, e, merged, nmerged, len);
+}
+
+/*
+ * ikkbz_tree_expand
+ *		Append the relations of the element headed by relation v to the
+ *		order, starting at position *n.
+ */
+static void
+ikkbz_tree_expand(IkkbzTree *tree, int v, int *order, int *n)
+{
+	IkkbzTreeNode *node = &tree->nodes[v];
+
+	check_stack_depth();
+
+	if (*n >= tree->nnodes)
+		lindp_failure("LinDP++: linearization has more than %d relations",
+					  tree->nnodes);
+
+	order[(*n)++] = v;
+
+	for (int i = 0; i < node->nabsorbed; i++)
+		ikkbz_tree_expand(tree, node->absorbed[i], order, n);
+}
+
+/*
+ * ikkbz_tree_linearization
+ *		Store the linearization for the start relation s, given the merged
+ *		chains of its children.
+ *
+ * The cost is computed the same way as by ikkbz_chain_cost.
+ */
+static void
+ikkbz_tree_linearization(IkkbzTree *tree, int s, int *chain, int len)
+{
+	IkkbzLinearization *lin = &tree->lins[s];
+	bool	   *seen = palloc0_array(bool, tree->nnodes);
+	double		T = 1.0;
+	double		C = 0.0;
+	int			n = 0;
+
+	lin->start = s;
+	lin->order = palloc_array(int, tree->nnodes);
+	lin->order[n++] = s;
+
+	for (int i = 0; i < len; i++)
+	{
+		IkkbzTreeNode *node = &tree->nodes[chain[i]];
+
+		ikkbz_combine_costs(&T, &C, node->T, node->C);
+		ikkbz_tree_expand(tree, chain[i], lin->order, &n);
+	}
+
+	lin->cost = tree->ctx->graph->card[s] * C;
+
+	if (n != tree->nnodes)
+		lindp_failure("LinDP++: linearization covers only %d of %d relations",
+					  n, tree->nnodes);
+
+	for (int i = 0; i < n; i++)
+	{
+		if (seen[lin->order[i]])
+			lindp_failure("LinDP++: relation %d appears in the linearization repeatedly",
+						  lin->order[i]);
+
+		seen[lin->order[i]] = true;
+	}
+
+	pfree(seen);
+}
+
+/*
+ * ikkbz_rotate
+ *		Derive the linearization for the start relation c from the
+ *		linearization for its neighbor r, by rotating the edge e = {r, c}
+ *		(paper [3], Fig. 2).
+ *
+ * The linearization for r is given by the merged chains of the children of
+ * r, i.e. the chain of c and the chains of the other children.  The
+ * precedence graphs for r and c differ only in the direction of the edge
+ * {r, c}, so the elements below r and c stay the same:
+ *
+ * 1. The merged chains of the children of c are the elements absorbed by c,
+ *	  followed by the rest of the chain of c.
+ *
+ * 2. r becomes a child of c.  Its chain is r followed by the merged chains
+ *	  of its other children, normalized.
+ *
+ * 3. The linearization for c is c followed by the chains of all its
+ *	  children, merged.  The chains of the children other than r are merged
+ *	  already, so they only need to be merged with the chain of r.
+ *
+ * The elements with the same rank have to be merged in the order of the
+ * edges leading to the chains of the children of c, so the relations are
+ * labeled by the edge on the path from c leading to them.
+ *
+ * The elements headed by relations other than r and c are reused, and only the
+ * chain of r is normalized again, so the linearization is exactly the same.
+ *
+ * Returns the merged chains of the children of c.
+ */
+static int *
+ikkbz_rotate(IkkbzTree *tree, int r, int c, int e, int *chain, int len,
+			 int *newlen)
+{
+	IkkbzTreeNode *cnode = &tree->nodes[c];
+	int		   *children = palloc_array(int, tree->nnodes);
+	int		   *rest = palloc_array(int, len);
+	int		   *rchain;
+	int		   *result;
+	int			nchildren;
+	int			nrest = 0;
+	int			nrchain;
+	int			i = 0;
+	int			j = 0;
+	int			k = 0;
+	bool		found = false;
+
+	ikkbz_tree_label(tree, c);
+
+	/* split the chain of c (labeled by other edges) from the others */
+	memcpy(children, cnode->absorbed, sizeof(int) * cnode->nabsorbed);
+	nchildren = cnode->nabsorbed;
+
+	for (int p = 0; p < len; p++)
+	{
+		int			w = chain[p];
+
+		if (w == c)
+			found = true;
+		else if (tree->label[w] == e)
+			rest[nrest++] = w;
+		else if (found)
+			children[nchildren++] = w;
+		else
+			lindp_failure("LinDP++: relation %d precedes relation %d heading its chain",
+						  w, c);
+	}
+
+	if (!found)
+		lindp_failure("LinDP++: relation %d missing in the linearization", c);
+
+	/* the chain of r, now a child of c */
+	rchain = ikkbz_tree_normalize(tree, r, e, rest, nrest, &nrchain);
+
+	/* merge it with the merged chains of the other children of c */
+	result = palloc_array(int, nchildren + nrchain);
+
+	while (i < nchildren || j < nrchain)
+	{
+		bool		take_child;
+
+		if (j >= nrchain)
+			take_child = true;
+		else if (i >= nchildren)
+			take_child = false;
+		else
+		{
+			double		rank_child = ikkbz_tree_rank(tree, children[i]);
+			double		rank_r = ikkbz_tree_rank(tree, rchain[j]);
+
+			/* on a tie, the chain reached over the lower edge goes first */
+			if (tree->label[children[i]] < e)
+				take_child = !(rank_r < rank_child);
+			else
+				take_child = (rank_child < rank_r);
+		}
+
+		result[k++] = take_child ? children[i++] : rchain[j++];
+	}
+
+	pfree(children);
+	pfree(rchain);
+	*newlen = k;
+
+	return result;
+}
+
+/*
+ * ikkbz_do_rotations
+ *		Derive the linearizations for the start relations in the subtrees of
+ *		relation r (reached over the edge e, -1 for the first relation), by
+ *		rotations, given the linearization for r.
+ */
+static void
+ikkbz_do_rotations(IkkbzTree *tree, int r, int e, int *chain, int len)
+{
+	check_stack_depth();
+
+	for (int i = 0; i < tree->nadj[r]; i++)
+	{
+		int			f = tree->adj[r][i];
+		int			c = ikkbz_tree_other(tree, f, r);
+		IkkbzTreeNode saved;
+		int		   *cchain;
+		int			clen;
+
+		if (f == e)
+			continue;
+
+		/* c heads a different element in the subtree, restore it after */
+		saved = tree->nodes[c];
+
+		cchain = ikkbz_rotate(tree, r, c, f, chain, len, &clen);
+		ikkbz_tree_linearization(tree, c, cchain, clen);
+		ikkbz_do_rotations(tree, c, f, cchain, clen);
+
+		pfree(cchain);
+		tree->nodes[c] = saved;
+	}
+}
+
+/*
+ * ikkbz_reroot
+ *		Compute the linearizations for all the start relations by re-rooting
+ *		the precedence graph.
+ *
+ * Returns NULL if the spanning tree has edges that are not simple, or if
+ * some ranks are not comparable.
+ *
+ * [3] considers only simple edges, and always re-root the precedence graph.
+ * Falling back to computing the linearizations from scratch (for other spanning
+ * trees, or for ranks that are not a number) is specific to this implementation.
+ * With assertions enabled, the linearizations are cross-checked with the
+ * computation from scratch, and have to be exactly the same.
+ */
+static IkkbzLinearization *
+ikkbz_reroot(IkkbzContext *ctx)
+{
+	IkkbzTree  *tree = ikkbz_tree_create(ctx);
+	int		   *chain;
+	int			len;
+
+	if (tree == NULL)
+		return NULL;
+
+	/* the linearization for the first relation */
+	chain = ikkbz_build_chain(tree, 0, -1, &len);
+	ikkbz_tree_linearization(tree, 0, chain, len);
+
+	/* the linearizations for the other relations */
+	ikkbz_do_rotations(tree, 0, -1, chain, len);
+
+	if (tree->nan)
+		return NULL;
+
+#ifdef USE_ASSERT_CHECKING
+	/* the linearizations must be the same as when computed from scratch */
+	for (int s = 0; s < tree->nnodes; s++)
+	{
+		IkkbzLinearization lin;
+
+		ikkbz_linearize_start(ctx, s, &lin);
+
+		if (memcmp(lin.order, tree->lins[s].order,
+				   sizeof(int) * tree->nnodes) != 0 ||
+			memcmp(&lin.cost, &tree->lins[s].cost, sizeof(double)) != 0)
+			lindp_failure("LinDP++: re-rooting changed the linearization for start relation %d",
+						  s);
+	}
+#endif
+
+	return tree->lins;
+}
+
+/*
  * lindp_linearizations
  *		Linearize the query graph using IKKBZ, for each start relation.
  *
  * IKKBZ-precedence is called as IKKBZ-precedence(Q, ∅, {s}, ∅) for each start
- * relation s, and the precedence graph is linearized.  The linearizations
- * are returned ordered by the cost of the left-deep plan, so the first one
- * is the order produced by the original IKKBZ algorithm.  At most nseeds
- * linearizations are returned (0 means all).
+ * relation s, and the precedence graph is linearized.  With rerooting, if
+ * the spanning tree has simple edges only, the linearizations are derived
+ * from each other by rotations instead (see ikkbz_reroot), with the same
+ * result.  The linearizations are returned ordered by the cost of the
+ * left-deep plan, so the first one is the order produced by the original
+ * IKKBZ algorithm.  At most nseeds linearizations are returned (0 means
+ * all).
  *
  * Running DP only for the cheapest ones is much faster for large queries,
  * but may miss a better plan.  Linearizations with the same cost are ordered
@@ -818,10 +1456,10 @@ ikkbz_compare_linearizations(const void *a, const void *b)
  * The spanning tree must have been computed already.
  */
 List *
-lindp_linearizations(LinDPGraph *g, int nseeds)
+lindp_linearizations(LinDPGraph *g, int nseeds, bool rerooting)
 {
 	IkkbzContext ctx;
-	IkkbzLinearization *lins;
+	IkkbzLinearization *lins = NULL;
 	List	   *result = NIL;
 	ListCell   *lc;
 
@@ -840,22 +1478,17 @@ lindp_linearizations(LinDPGraph *g, int nseeds)
 	for (int i = 0; i < g->nnodes; i++)
 		ctx.all = bms_add_member(ctx.all, i);
 
-	lins = palloc_array(IkkbzLinearization, g->nnodes);
+	if (rerooting)
+		lins = ikkbz_reroot(&ctx);
 
-	for (int s = 0; s < g->nnodes; s++)
+	if (lins != NULL)
+		elog(DEBUG1, "LinDP++ linearizations derived by re-rooting");
+	else
 	{
-		IkkbzNode  *Pv;
-		List	   *chain;
+		lins = palloc_array(IkkbzLinearization, g->nnodes);
 
-		/* IKKBZ-precedence(Q, ∅, {s}, ∅) */
-		ctx.marked = NULL;
-		Pv = ikkbz_precedence(&ctx, NULL, bms_make_singleton(s), NULL, NULL,
-							  NULL);
-		chain = ikkbz_linearize(Pv);
-
-		lins[s].start = s;
-		lins[s].order = ikkbz_chain_order(&ctx, chain);
-		lins[s].cost = ikkbz_chain_cost(chain);
+		for (int s = 0; s < g->nnodes; s++)
+			ikkbz_linearize_start(&ctx, s, &lins[s]);
 	}
 
 	qsort(lins, g->nnodes, sizeof(IkkbzLinearization),

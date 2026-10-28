@@ -90,6 +90,7 @@ DEBUG:  LinDP++ edge 3: {3} - {4} kind 1 jointype 0 sel 0.01 (mst)
 DEBUG:  LinDP++ edge 4: {4} - {5} kind 1 jointype 0 sel 0.01 (mst)
 DEBUG:  LinDP++ edge 5: {0} - {2} kind 0 jointype 0 sel 1
 DEBUG:  LinDP++ edge 6: {3} - {5} kind 0 jointype 0 sel 1
+DEBUG:  LinDP++ linearizations derived by re-rooting
 DEBUG:  LinDP++ linearization 0 (start 0, cost 1226): 0 1 2 4 5 3
 DEBUG:  LinDP++ linearization 1 (start 1, cost 1226): 1 0 2 4 5 3
 DEBUG:  LinDP++ linearization 2 (start 2, cost 2226): 2 1 0 4 5 3
@@ -155,6 +156,7 @@ SELECT count(*)
   LEFT JOIN lindp_cp_c c ON b.c = c.x;
 DEBUG:  LinDP++ edge 0: {1} - {2} kind 4 jointype 1 sel 0.01 (mst)
 DEBUG:  LinDP++ edge 1: {0} - {1} kind 1 jointype 0 sel 0.01 (mst)
+DEBUG:  LinDP++ linearizations derived by re-rooting
 DEBUG:  LinDP++ linearization 0 (start 0, cost 2000): 0 1 2
 DEBUG:  LinDP++ linearization 1 (start 1, cost 2000): 1 0 2
 DEBUG:  LinDP++ linearization 2 (start 2, cost 2100): 2 1 0

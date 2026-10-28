@@ -135,7 +135,7 @@ extern void lindp_compute_mst(LinDPGraph *g);
 extern char *lindp_nodes_to_string(LinDPGraph *g, Bitmapset *nodes);
 
 /* lindp_ikkbz.c */
-extern List *lindp_linearizations(LinDPGraph *g, int nseeds);
+extern List *lindp_linearizations(LinDPGraph *g, int nseeds, bool rerooting);
 
 /* lindp_dp.c */
 extern LinDPState *lindp_dp_create(PlannerInfo *root, LinDPGraph *g,

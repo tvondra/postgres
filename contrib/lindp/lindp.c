@@ -11,7 +11,9 @@
  *	  and compute a minimum spanning tree.
  *
  * 2. Linearize the spanning tree using the IKKBZ algorithm, generalized to
- *	  hypergraphs.  This gives a linearization for each start relation.
+ *	  hypergraphs.  This gives a linearization for each start relation (if
+ *	  the spanning tree has simple edges only, the linearizations are derived
+ *	  from each other by re-rooting the precedence graph).
  *
  * 3. Run a dynamic programming algorithm, considering only join trees whose
  *	  subtrees cover contiguous ranges of the linearization, and pick the
@@ -84,6 +86,7 @@ static int	lindp_min_relations = 12;
 static int	lindp_max_relations = 100;
 static int	lindp_transfer = LINDP_TRANSFER_SORTED;
 static bool lindp_adaptive_dp = true;
+static bool lindp_rerooting = true;
 int			lindp_seeds = 10;
 bool		lindp_crossproducts = true;
 
@@ -172,6 +175,18 @@ _PG_init(void)
 							 "Considers only the ranges of a linearization with a connected "
 							 "query graph, instead of all the ranges.",
 							 &lindp_adaptive_dp,
+							 true,
+							 PGC_USERSET,
+							 0,
+							 NULL, NULL, NULL);
+
+	DefineCustomBoolVariable("lindp.rerooting",
+							 "Enables re-rooting of the IKKBZ precedence graph in LinDP++.",
+							 "Derives the IKKBZ linearization for a start relation from the "
+							 "linearization for a neighbor, by rotating the edge between them, "
+							 "instead of computing it from scratch.  Applies only to spanning "
+							 "trees with simple edges, and produces the same linearizations.",
+							 &lindp_rerooting,
 							 true,
 							 PGC_USERSET,
 							 0,
@@ -363,7 +378,7 @@ lindp_join_search(PlannerInfo *root, int levels_needed, List *initial_rels)
 	lindp_compute_mst(g);
 
 	/* O = IKKBZ(Q') */
-	orders = lindp_linearizations(g, lindp_seeds);
+	orders = lindp_linearizations(g, lindp_seeds, lindp_rerooting);
 
 	/* pick the linearization with the best plan */
 	if (list_length(orders) == 1)

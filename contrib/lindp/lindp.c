@@ -37,13 +37,16 @@
  * [3] Altan Birler, Mihail Stoian, Thomas Neumann: Optimizing Linearized
  *	   Join Enumeration by Adapting to the Query Structure.  BTW 2025.
  *
- * The reordering constraints of non-inner joins are encoded into the query
- * graph using hyperedges, similar to the conflict detection in:
+ * [1] and [2] assume the reordering constraints of non-inner joins to be
+ * encoded into the query graph as described in:
  *
  * [4] Guido Moerkotte, Pit Fender, Marius Eich: On the Correct and Complete
  *	   Enumeration of the Core Search Space.  SIGMOD 2013.
  *
- * Comments point out the places where the code differs from the papers.
+ * We take the constraints from the planner instead (the minimal sides of the
+ * special joins, and join_is_legal), and fold them into the hyperedges using
+ * the rule simplification of [4] (see lindp_graph.c).
+ *
  *
  * Copyright (c) 2026, PostgreSQL Global Development Group
  *

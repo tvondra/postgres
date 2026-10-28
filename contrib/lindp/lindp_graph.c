@@ -21,17 +21,21 @@
  * nodes of the rigid set end up adjacent in the linearization.
  *
  * Edges that are not derived from a special join are also extended so that
- * the join they represent does not conflict with the special joins, in a way
- * similar to the conflict detection in [4] (the total eligibility sets).
+ * the join they represent does not conflict with the special joins.  This is
+ * the rule simplification of [4], applied to the rule join_is_legal enforces.
+ * The conflicts have to be folded into the hyperedges, because IKKBZ only
+ * sees the hyperedges.
  * Lateral references are handled as "dependent joins", which have to be
  * joined to all the referenced nodes at once (see
  * lindp_collect_lateral_joins).
  *
  * This differs from the papers.  Both [1] and [2] assume the reordering
  * constraints of non-inner joins to be encoded in the hyperedges as described
- * in [4].  The rigid sets, the extension of the edges and the dependent joins
- * are specific to this implementation.  They are needed because join_is_legal
- * is stricter than the hyperedges.
+ * in [4], by conflict detectors working on the operator tree.  Deriving the
+ * hyperedges from the rule of join_is_legal (the rigid sets and the extension
+ * of the edges), and the dependent joins, are specific to this implementation.
+ * They are needed because join_is_legal is stricter than the edges of the
+ * special joins alone.
  *
  * Copyright (c) 2026, PostgreSQL Global Development Group
  *
@@ -980,7 +984,10 @@ lindp_touches_set(Bitmapset *nodes, Bitmapset *set)
  * A set of nodes touches a special join if it overlaps the min_righthand
  * without being contained in it.  join_is_legal() only allows such a join if
  * it performs the special join, or if the special join is performed within
- * one of the inputs, so the min_lefthand and min_righthand are added.
+ * one of the inputs, so the min_lefthand and min_righthand are added (the
+ * rule simplification of [4]).  This ignores the exceptions in
+ * join_is_legal(), e.g. the unique-ified right-hand side of a semijoin joined
+ * to less than the min_lefthand, so such joins are not considered.
  */
 static Bitmapset *
 lindp_close_nodes(LinDPGraph *g, Bitmapset *nodes)
@@ -1242,11 +1249,10 @@ lindp_split_perform(LinDPGraph *g, Bitmapset *nodes,
  * required_relids, so their edges already cover the whole special join.  But
  * that's not the case for lateral references, nor for the pairs of nodes the
  * standard join search would consider joining.  Their edges are extended in
- * three steps, similar to the conflict detection with total eligibility sets
- * in [4]:
+ * three steps:
  *
  * 1) The nodes of the edge are extended by all special joins (and rigid sets)
- *	  the edge touches, until nothing changes.
+ *	  the edge touches, until nothing changes (see lindp_close_nodes).
  *
  * 2) The min_lefthand and min_righthand of those special joins (and the rigid
  *	  sets) are merged into components, that have to stay on one side.
@@ -1255,7 +1261,9 @@ lindp_split_perform(LinDPGraph *g, Bitmapset *nodes,
  *	  edge are on different sides of the join and the join is legal, i.e. it
  *	  either performs all the touched special joins within the sides, or it
  *	  performs exactly one of them.  If neither is possible, the original
- *	  sides are allowed to end up on the same side of the join.
+ *	  sides are allowed to end up on the same side of the join.  This
+ *	  differs from [4], which takes the sides from the operator tree, but
+ *	  the planner flattens the inner joins.
  *
  * Returns false if the edge can't represent any valid join.
  */

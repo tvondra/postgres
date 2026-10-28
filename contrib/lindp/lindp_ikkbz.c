@@ -70,11 +70,13 @@ typedef struct IkkbzNode
 } IkkbzNode;
 
 /*
- * Solution r of a group G: the shortest prefix of the best linearization of
- * the group covering G.
+ * Solution r of a group G, reached over a hyperedge with the tail I: the
+ * shortest prefix of the best linearization of the group covering G.
  */
 typedef struct IkkbzGroup
 {
+	Bitmapset  *I;
+	Bitmapset  *G;
 	List	   *nodes;			/* r, relations in join order */
 	Bitmapset  *members;		/* relations in r */
 	double		card;			/* estimated cardinality of r */
@@ -95,6 +97,7 @@ typedef struct IkkbzContext
 	int			nedges;
 	Bitmapset  *all;			/* V */
 	Bitmapset  *marked;			/* relations of the current precedence graph */
+	List	   *memo;			/* memoized group solutions (IkkbzGroup) */
 } IkkbzContext;
 
 static IkkbzNode *ikkbz_precedence(IkkbzContext *ctx, Bitmapset *I,
@@ -417,6 +420,54 @@ ikkbz_linearize(IkkbzNode *node)
 }
 
 /*
+ * ikkbz_memoized
+ *		Return the memoized solution for group G (reached from I), if any.
+ *
+ * This differs from [2], which memoizes the solutions by the group G alone.
+ * The rigid hyperedges are traversed in both orientations, so the same group
+ * can be reached from different tails, i.e. linearized on different
+ * subgraphs.
+ */
+static IkkbzGroup *
+ikkbz_memoized(IkkbzContext *ctx, Bitmapset *I, Bitmapset *G)
+{
+	ListCell   *lc;
+
+	foreach(lc, ctx->memo)
+	{
+		IkkbzGroup *group = (IkkbzGroup *) lfirst(lc);
+
+		if (bms_equal(group->I, I) && bms_equal(group->G, G))
+			return group;
+	}
+
+	return NULL;
+}
+
+/*
+ * ikkbz_memoize
+ *		Memoize the solution of a group (replacing a previous one).
+ */
+static void
+ikkbz_memoize(IkkbzContext *ctx, IkkbzGroup *group)
+{
+	ListCell   *lc;
+
+	foreach(lc, ctx->memo)
+	{
+		IkkbzGroup *old = (IkkbzGroup *) lfirst(lc);
+
+		if (bms_equal(old->I, group->I) && bms_equal(old->G, group->G))
+		{
+			lfirst(lc) = group;
+			return;
+		}
+	}
+
+	ctx->memo = lappend(ctx->memo, group);
+}
+
+/*
  * ikkbz_cover_group
  *		Smallest prefix r of the linearization b covering all relations of
  *		the group G.
@@ -425,7 +476,7 @@ ikkbz_linearize(IkkbzNode *node)
  * nested groups are kept intact.
  */
 static IkkbzGroup *
-ikkbz_cover_group(IkkbzContext *ctx, List *b, Bitmapset *G)
+ikkbz_cover_group(IkkbzContext *ctx, List *b, Bitmapset *I, Bitmapset *G)
 {
 	IkkbzGroup *r = palloc0_object(IkkbzGroup);
 	List	   *units = NIL;
@@ -434,6 +485,8 @@ ikkbz_cover_group(IkkbzContext *ctx, List *b, Bitmapset *G)
 	foreach(lc, b)
 		units = list_concat(units, ikkbz_units((IkkbzItem *) lfirst(lc)));
 
+	r->I = I;
+	r->G = G;
 	r->card = 1.0;
 
 	foreach(lc, units)
@@ -480,6 +533,7 @@ ikkbz_is_rigid(IkkbzContext *ctx, Bitmapset *G)
  *		IKKBZ-solve-group).
  *
  *		if |G| = 1 return G
+ *		if memoized(G) return memoized(G)
  *		b = ∅
  *		for each s ∈ G
  *			Pv = IKKBZ-precedence(Q, ∅, s, X ∪ I + s)
@@ -487,15 +541,19 @@ ikkbz_is_rigid(IkkbzContext *ctx, Bitmapset *G)
  *			if b = ∅ ∨ C(Pv) < C(b)
  *				b = Pv
  *		r = smallest subsequence of b that covers all g ∈ G
+ *		memoize r as solution for G
  *		return r
  *
  * The group is linearized on the subgraph behind the hyperedge, i.e.
  * without X (which includes the tail I).  For a spanning tree, that subgraph
- * does not contain any relation of the enclosing precedence graph either.
+ * does not contain any relation of the enclosing precedence graph either,
+ * so the solution does not depend on the start relation and can be reused.
  * Edges of special joins and lateral references closing a cycle in the
  * spanning tree may break that, so the relations of the enclosing precedence
- * graph are excluded explicitly.  This differs from [2], which assumes the
- * spanning tree to be a tree (see lindp_compute_mst).
+ * graph are excluded explicitly, and a memoized solution is used only if it
+ * does not overlap with them.  This differs from [2], which assumes the
+ * spanning tree to be a tree (see lindp_compute_mst), and which reuses the
+ * memoized solutions unconditionally.
  *
  * The minimal right-hand side of a special join (a rigid group) has to be
  * joined as a unit, so it's linearized on its own, without the rest of the
@@ -517,12 +575,20 @@ ikkbz_solve_group(IkkbzContext *ctx, Bitmapset *I, Bitmapset *G,
 		int			g = bms_singleton_member(G);
 
 		r = palloc0_object(IkkbzGroup);
+		r->I = I;
+		r->G = G;
 		r->nodes = list_make1_int(g);
 		r->members = G;
 		r->card = ctx->graph->card[g];
 
 		return r;
 	}
+
+	/* if memoized(G) return memoized(G) */
+	r = ikkbz_memoized(ctx, I, G);
+	if (r != NULL && !bms_overlap(r->members, X) &&
+		!bms_overlap(r->members, marked))
+		return r;
 
 	if (ikkbz_is_rigid(ctx, G))
 		X = bms_difference(ctx->all, G);
@@ -553,7 +619,10 @@ ikkbz_solve_group(IkkbzContext *ctx, Bitmapset *I, Bitmapset *G,
 	ctx->marked = marked;
 
 	/* r = smallest subsequence of b that covers all g ∈ G */
-	r = ikkbz_cover_group(ctx, b, G);
+	r = ikkbz_cover_group(ctx, b, I, G);
+
+	/* memoize r as solution for G */
+	ikkbz_memoize(ctx, r);
 
 	return r;
 }

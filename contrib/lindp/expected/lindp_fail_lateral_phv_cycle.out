@@ -230,28 +230,27 @@ LEFT JOIN (LATERAL (SELECT u.id AS uid, v.id AS vid, w.id AS wid, z.id AS zid,
 		LATERAL (SELECT * FROM phcy_z z WHERE z.x = u.x OFFSET 0) z) d
 	JOIN LATERAL (SELECT coalesce(d.wid, d.zid, x.id) AS v) s ON d.vp = s.v)
 ON x.id = d.uid;
-                                    QUERY PLAN                                     
------------------------------------------------------------------------------------
+                                 QUERY PLAN                                  
+-----------------------------------------------------------------------------
  Nested Loop Left Join
    ->  Seq Scan on phcy_x x
    ->  Nested Loop
-         ->  Seq Scan on phcy_u u
-               Filter: (x.id = id)
+         Join Filter: (COALESCE(u.y, v.y, x.y) = COALESCE(w.id, z.id, x.id))
          ->  Nested Loop
-               Join Filter: (COALESCE(u.y, v.y, x.y) = COALESCE(w.id, z.id, x.id))
-               ->  Nested Loop
-                     ->  Seq Scan on phcy_w w
-                     ->  Memoize
-                           Cache Key: w.x
-                           Cache Mode: binary
-                           ->  Subquery Scan on v
-                                 ->  Seq Scan on phcy_v v_1
-                                       Filter: (x = w.x)
+               ->  Seq Scan on phcy_w w
                ->  Materialize
-                     ->  Subquery Scan on z
-                           ->  Seq Scan on phcy_z z_1
+                     ->  Nested Loop
+                           ->  Seq Scan on phcy_u u
+                                 Filter: (x.id = id)
+                           ->  Seq Scan on phcy_z z
                                  Filter: (x = u.x)
-(19 rows)
+         ->  Memoize
+               Cache Key: w.x
+               Cache Mode: binary
+               ->  Subquery Scan on v
+                     ->  Seq Scan on phcy_v v_1
+                           Filter: (x = w.x)
+(18 rows)
 
 EXPLAIN (COSTS OFF)
 SELECT x.id, u.id, d.v, s.v
@@ -263,24 +262,24 @@ LEFT JOIN ((phcy_u u
 	ON u.id = w.id AND u.y = d.m1id)
 	CROSS JOIN LATERAL (SELECT coalesce(u.y, d.m2id, x.y) AS v) s)
 ON x.id = u.id;
-                   QUERY PLAN                    
--------------------------------------------------
+                   QUERY PLAN                   
+------------------------------------------------
  Nested Loop Left Join
    ->  Seq Scan on phcy_x x
    ->  Nested Loop
-         ->  Seq Scan on phcy_u u
-               Filter: (x.id = id)
          ->  Nested Loop
+               ->  Seq Scan on phcy_u u
+                     Filter: (x.id = id)
                ->  Subquery Scan on w
                      Filter: (u.id = w.id)
                      ->  Seq Scan on phcy_w w_1
                            Filter: (x = u.x)
-               ->  Nested Loop
-                     Join Filter: (m1.id = m2.x)
-                     ->  Seq Scan on phcy_v m1
-                           Filter: (u.y = id)
-                     ->  Seq Scan on phcy_z m2
-                           Filter: (u.y = x)
+         ->  Nested Loop
+               Join Filter: (m1.id = m2.x)
+               ->  Seq Scan on phcy_v m1
+                     Filter: (u.y = id)
+               ->  Seq Scan on phcy_z m2
+                     Filter: (u.y = x)
 (16 rows)
 
 RESET lindp.max_relations;

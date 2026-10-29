@@ -125,6 +125,12 @@ lindp_get_edge(LinDPGraph *g, int i)
 /* state of the linearized DP (lindp_dp.c) */
 typedef struct LinDPState LinDPState;
 
+/*
+ * A join search algorithm, building the join tree for a list of relations
+ * (the inner algorithm of the iterative DP, lindp_idp.c).
+ */
+typedef RelOptInfo *(*LinDPSearchFunction) (PlannerInfo *root, List *rels);
+
 /* GUC variables (lindp.c) */
 extern int	lindp_seeds;
 extern bool lindp_crossproducts;
@@ -142,5 +148,10 @@ extern LinDPState *lindp_dp_create(PlannerInfo *root, LinDPGraph *g,
 								   bool isolate, bool adaptive);
 extern RelOptInfo *linearized_dp(LinDPState *dp, int *order, int p);
 extern void lindp_dp_destroy(LinDPState *dp);
+extern void lindp_finalize_rel(PlannerInfo *root, RelOptInfo *rel);
+
+/* lindp_idp.c */
+extern RelOptInfo *goo_dp(PlannerInfo *root, List *initial_rels,
+						  LinDPSearchFunction dp, int k, int budget);
 
 #endif							/* LINDP_H */

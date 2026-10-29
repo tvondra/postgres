@@ -6,6 +6,7 @@ OBJS = \
 	lindp.o \
 	lindp_dp.o \
 	lindp_graph.o \
+	lindp_idp.o \
 	lindp_ikkbz.o
 
 PGFILEDESC = "lindp - LinDP++ join order search"
@@ -17,6 +18,7 @@ REGRESS = \
 	lindp_transfer \
 	lindp_adaptive \
 	lindp_rerooting \
+	lindp_idp \
 	lindp_antijoin \
 	lindp_failure \
 	lindp_fail_degenerate_join \

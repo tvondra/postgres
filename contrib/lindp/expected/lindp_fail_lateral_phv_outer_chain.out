@@ -486,13 +486,13 @@ ON x.id = s.bid;
    ->  Seq Scan on phoc_x x
    ->  Nested Loop
          Join Filter: (b.id = d.id)
-         ->  Nested Loop
-               ->  Seq Scan on phoc_b b
-                     Filter: (x.id = id)
-               ->  Hash Right Join
-                     Hash Cond: (c.x = e.id)
-                     ->  Seq Scan on phoc_c c
-                     ->  Hash
+         ->  Hash Right Join
+               Hash Cond: (c.x = e.id)
+               ->  Seq Scan on phoc_c c
+               ->  Hash
+                     ->  Nested Loop
+                           ->  Seq Scan on phoc_b b
+                                 Filter: (x.id = id)
                            ->  Subquery Scan on e
                                  Filter: (b.id = e.id)
                                  ->  Seq Scan on phoc_e e_1
@@ -554,41 +554,40 @@ LEFT JOIN LATERAL (SELECT a.id AS aid, c.id AS cid,
 		JOIN LATERAL (SELECT * FROM phoc_c c WHERE c.x = g.x OFFSET 0) c
 		ON true) s
 ON x.id = s.aid;
-                               QUERY PLAN                               
-------------------------------------------------------------------------
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
  Nested Loop Left Join
    ->  Seq Scan on phoc_x x
    ->  Nested Loop
-         ->  Nested Loop
-               Join Filter: (a.x = y.x)
-               ->  Nested Loop
-                     ->  Seq Scan on phoc_a a
-                           Filter: (x.id = id)
-                     ->  Hash Right Join
-                           Hash Cond: (e.id = h.id)
-                           ->  Seq Scan on phoc_e e
-                           ->  Hash
-                                 ->  Subquery Scan on h
-                                       ->  Seq Scan on phoc_h h_1
-                                             Filter: (x = a.x)
-               ->  Hash Left Join
-                     Hash Cond: (y.id = g.id)
-                     ->  Seq Scan on phoc_y y
+         ->  Nested Loop Left Join
+               Join Filter: (y.id = g.id)
+               ->  Hash Right Join
+                     Hash Cond: (e.id = h.id)
+                     ->  Seq Scan on phoc_e e
                      ->  Hash
                            ->  Hash Join
-                                 Hash Cond: (g.id = f.id)
-                                 ->  Seq Scan on phoc_g g
+                                 Hash Cond: (y.x = a.x)
+                                 ->  Seq Scan on phoc_y y
                                  ->  Hash
-                                       ->  Subquery Scan on f
-                                             ->  Seq Scan on phoc_f f_1
-                                                   Filter: (x = e.x)
+                                       ->  Nested Loop
+                                             ->  Seq Scan on phoc_a a
+                                                   Filter: (x.id = id)
+                                             ->  Seq Scan on phoc_h h
+                                                   Filter: (x = a.x)
+               ->  Hash Join
+                     Hash Cond: (g.id = f.id)
+                     ->  Seq Scan on phoc_g g
+                     ->  Hash
+                           ->  Subquery Scan on f
+                                 ->  Seq Scan on phoc_f f_1
+                                       Filter: (x = e.x)
          ->  Memoize
                Cache Key: g.x
                Cache Mode: binary
                ->  Subquery Scan on c
                      ->  Seq Scan on phoc_c c_1
                            Filter: (x = g.x)
-(32 rows)
+(31 rows)
 
 RESET lindp.max_relations;
 -- Results with the standard join search, for comparison

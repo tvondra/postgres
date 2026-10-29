@@ -38,7 +38,7 @@
 -- lindp GUC settings (lindp.min_relations = 12, lindp.seeds = 10,
 -- join_collapse_limit = 8, from_collapse_limit = 8).
 --
--- Fixed by restoring the original root->join_rel_hash in lindp_join_search()
+-- Fixed by restoring the original root->join_rel_hash in lindp_search()
 -- before building the final plan.
 -- ===========================================================================
 

@@ -28,6 +28,10 @@
 --    lindp_search() on the 3-relation subtree {goo_a, goo_b, goo_c}, which
 --    fails because lindp_close_nodes() closes {goo_b} - {goo_c} to include
 --    goo_a.
+--
+-- Both failures were fixed by treating the rels a placeholder with lateral
+-- references is evaluated at as a rigid set, joined to the referenced rels
+-- as a unit (see lindp_collect_special_joins).
 -- ===========================================================================
 
 LOAD 'lindp';
@@ -110,15 +114,16 @@ LEFT JOIN
 ON goo_x.id = goo_a.id;
 
 -- ---------------------------------------------------------------------------
--- Failing queries under GOO-DP (nrels = 4 > lindp.max_relations = 3)
+-- Previously failing queries under GOO-DP (nrels = 4 > lindp.max_relations = 3)
 -- ---------------------------------------------------------------------------
 SET geqo = off;
 SET geqo_threshold = 12;
 SET lindp.enabled = on;
 SET lindp.min_relations = 2;
 SET lindp.max_relations = 3;
+SET lindp.idp = on;
 
--- Query 1: fails inside goo_force_join() with:
+-- Query 1: used to fail inside goo_force_join() with:
 --   ERROR:  LinDP++: GOO found no valid join for 2 join trees
 EXPLAIN (COSTS OFF)
 SELECT goo_x.id, s3.v1
@@ -134,7 +139,8 @@ FULL JOIN (
 	) s3
 ) ON goo_x.x = r2.id AND goo_x.id = s3.v0;
 
--- Query 2: goo() builds initial tree, then IDP window optimization fails with:
+-- Query 2: goo() builds initial tree, then IDP window optimization used to
+-- fail with:
 --   ERROR:  LinDP++: no valid join tree for linearization 2 0 1
 EXPLAIN (COSTS OFF)
 SELECT goo_x.id, ss.v

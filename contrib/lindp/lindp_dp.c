@@ -87,7 +87,7 @@ lindp_linked(LinDPEdgeSpan *spans, int nspans, int i, int k, int j)
  *		Finish a join relation after all paths were added to it, the same
  *		way standard_join_search does.
  */
-static void
+void
 lindp_finalize_rel(PlannerInfo *root, RelOptInfo *rel)
 {
 	bool		is_top_rel = bms_equal(rel->relids, root->all_query_rels);

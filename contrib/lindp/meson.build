@@ -4,6 +4,7 @@ lindp_sources = files(
   'lindp.c',
   'lindp_dp.c',
   'lindp_graph.c',
+  'lindp_idp.c',
   'lindp_ikkbz.c',
 )
 
@@ -31,6 +32,7 @@ tests += {
       'lindp_transfer',
       'lindp_adaptive',
       'lindp_rerooting',
+      'lindp_idp',
       'lindp_antijoin',
       'lindp_failure',
       'lindp_fail_degenerate_join',

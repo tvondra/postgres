@@ -20,6 +20,12 @@
  *	  best plan over all the linearizations.  Linearizations sharing a
  *	  suffix share the part of the DP state for the suffix.
  *
+ * Joins of more than lindp.max_relations relations are planned using
+ * iterative DP instead, unless lindp.idp is off (see lindp_idp.c): a join
+ * tree is built greedily, and its subtrees of up to lindp.max_relations
+ * relations are then improved by LinDP++, until the optimization budget is
+ * exhausted.
+ *
  * The algorithm is described in these papers:
  *
  * [1] Thomas Neumann, Bernhard Radke: Adaptive Optimization of Very Large
@@ -84,6 +90,8 @@ static const struct config_enum_entry lindp_transfer_options[] = {
 static bool lindp_enabled = true;
 static int	lindp_min_relations = 12;
 static int	lindp_max_relations = 100;
+static bool lindp_idp = true;
+static int	lindp_idp_budget = 10000;
 static int	lindp_transfer = LINDP_TRANSFER_SORTED;
 static bool lindp_adaptive_dp = true;
 static bool lindp_rerooting = true;
@@ -126,10 +134,35 @@ _PG_init(void)
 
 	DefineCustomIntVariable("lindp.max_relations",
 							"Maximum number of relations for LinDP++ to be used.",
-							"Joins of more relations use the standard join search (or GEQO).",
+							"Joins of more relations use iterative DP with LinDP++ as the inner "
+							"algorithm (see lindp.idp), or the standard join search (or GEQO) "
+							"if that is disabled.",
 							&lindp_max_relations,
 							100,
 							2, INT_MAX,
+							PGC_USERSET,
+							0,
+							NULL, NULL, NULL);
+
+	DefineCustomBoolVariable("lindp.idp",
+							 "Enables iterative DP for joins too large for LinDP++.",
+							 "Joins of more than lindp.max_relations relations are planned by "
+							 "building a join tree greedily, and improving its subtrees of up to "
+							 "lindp.max_relations relations using LinDP++.  If disabled, such "
+							 "joins use the standard join search (or GEQO).",
+							 &lindp_idp,
+							 true,
+							 PGC_USERSET,
+							 0,
+							 NULL, NULL, NULL);
+
+	DefineCustomIntVariable("lindp.idp_budget",
+							"Sets the optimization budget of the iterative DP.",
+							"Improving a subtree of N relations using LinDP++ consumes N*N of "
+							"the budget.  Zero means the greedy join tree is used as is.",
+							&lindp_idp_budget,
+							10000,
+							0, INT_MAX,
 							PGC_USERSET,
 							0,
 							NULL, NULL, NULL);
@@ -315,24 +348,15 @@ lindp_best_linearization(PlannerInfo *root, LinDPGraph *g, List *orders)
 }
 
 /*
- * lindp_join_search
- *		The join search hook.
+ * lindp_search
+ *		Build the join tree for a list of relations using LinDP++.
  *
- * Use LinDP++ if enabled and the number of relations is in the configured
- * range, otherwise pass the join search to the previous hook, GEQO or the
- * standard join search.  Once LinDP++ is chosen, there's no fallback: it
- * has to produce a plan for any join.
- *
- * This differs from [1], which uses LinDP as a part of an adaptive framework:
- * DPhyp for small queries, DPhyp or LinDP for up to 100 relations (depending
- * on the number of connected subgraphs, counted by countCC), and GOO-DP for
- * larger queries.  [2] suggests iterative DP with LinDP++ as the inner
- * algorithm for queries with more than 100-150 relations.  Here the range of
- * relations is set by lindp.min_relations and lindp.max_relations, and the
- * standard join search (or GEQO) handles the other joins.
+ * This is also the inner algorithm of the iterative DP (see goo_dp), which
+ * calls it for subsets of the initial rels (or join relations built by
+ * previous calls), regardless of lindp.min_relations.
  */
 static RelOptInfo *
-lindp_join_search(PlannerInfo *root, int levels_needed, List *initial_rels)
+lindp_search(PlannerInfo *root, List *rels)
 {
 	MemoryContext lindp_context;
 	MemoryContext oldcxt;
@@ -342,18 +366,6 @@ lindp_join_search(PlannerInfo *root, int levels_needed, List *initial_rels)
 	int		   *best_order;
 	LinDPState *dp;
 	RelOptInfo *result;
-
-	if (!lindp_enabled ||
-		levels_needed < lindp_min_relations ||
-		levels_needed > lindp_max_relations)
-	{
-		if (prev_join_search_hook)
-			return prev_join_search_hook(root, levels_needed, initial_rels);
-		else if (enable_geqo && levels_needed >= geqo_threshold)
-			return geqo(root, levels_needed, initial_rels);
-		else
-			return standard_join_search(root, levels_needed, initial_rels);
-	}
 
 	lindp_context = AllocSetContextCreate(CurrentMemoryContext,
 										  "LinDP++",
@@ -374,7 +386,7 @@ lindp_join_search(PlannerInfo *root, int levels_needed, List *initial_rels)
 	savehash = root->join_rel_hash;
 
 	/* Q' = minimal spanning tree of Q */
-	g = lindp_build_graph(root, initial_rels);
+	g = lindp_build_graph(root, rels);
 	lindp_compute_mst(g);
 
 	/* O = IKKBZ(Q') */
@@ -398,4 +410,47 @@ lindp_join_search(PlannerInfo *root, int levels_needed, List *initial_rels)
 	MemoryContextDelete(lindp_context);
 
 	return result;
+}
+
+/*
+ * lindp_join_search
+ *		The join search hook.
+ *
+ * Use LinDP++ if enabled and the number of relations is in the configured
+ * range, and iterative DP with LinDP++ as the inner algorithm (GOO-DP, see
+ * goo_dp) for joins of more than lindp.max_relations relations.  Otherwise
+ * pass the join search to the previous hook, GEQO or the standard join
+ * search.  Once LinDP++ is chosen, there's no fallback: it has to produce a
+ * plan for any join.
+ *
+ * This differs from [1], which uses LinDP as a part of an adaptive framework:
+ * DPhyp for small queries, DPhyp or LinDP for up to 100 relations (depending
+ * on the number of connected subgraphs, counted by countCC), and GOO-DP for
+ * larger queries.  Here the smaller joins are handled by the standard join
+ * search (or GEQO), and the limits are set by lindp.min_relations and
+ * lindp.max_relations.  [1] uses DPhyp as the inner algorithm of GOO-DP for
+ * queries with hyperedges (with k = 10), as linearizedDP did not support
+ * hypergraphs, while here the inner algorithm is always LinDP++, as [2]
+ * suggests.
+ */
+static RelOptInfo *
+lindp_join_search(PlannerInfo *root, int levels_needed, List *initial_rels)
+{
+	if (!lindp_enabled ||
+		levels_needed < lindp_min_relations ||
+		(levels_needed > lindp_max_relations && !lindp_idp))
+	{
+		if (prev_join_search_hook)
+			return prev_join_search_hook(root, levels_needed, initial_rels);
+		else if (enable_geqo && levels_needed >= geqo_threshold)
+			return geqo(root, levels_needed, initial_rels);
+		else
+			return standard_join_search(root, levels_needed, initial_rels);
+	}
+
+	if (levels_needed > lindp_max_relations)
+		return goo_dp(root, initial_rels, lindp_search, lindp_max_relations,
+					  lindp_idp_budget);
+
+	return lindp_search(root, initial_rels);
 }

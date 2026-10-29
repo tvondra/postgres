@@ -19,10 +19,10 @@ For example, to plan 100 queries joining 12 relations each:
     ./lindp_bench.py -h /tmp -p 5432 -d postgres 1 12 100
 
 The schema (and the data) and the queries are determined by the seed and the
-number of relations (and the --min-rows, --max-rows, --full-joins and
---no-complex-clauses options), and do not depend on the Python version.  Query
-K is the same no matter how many queries are generated, so a run with more
-queries extends a run with fewer queries.
+number of relations (and the --min-rows, --max-rows, --full-joins,
+--no-complex-clauses, --sparse and --dense options), and do not depend on the
+Python version.  Query K is the same no matter how many queries are
+generated, so a run with more queries extends a run with fewer queries.
 
 The tool requires Python 3.8 or later and psycopg2 (only --dry-run works
 without psycopg2).  The -h, -p, -U and -d options are passed to libpq (as in
@@ -50,6 +50,11 @@ Options:
     --no-complex-clauses
                 do not generate complex join clauses, referencing more than
                 two relations (e.g. t1.a + t2.b = t3.c)
+    --sparse    generate only sparse joins, each relation joined to a few
+                other relations (by default, both sparse and dense joins are
+                generated)
+    --dense     generate only dense joins, each relation joined to many other
+                relations (close to a clique)
     --timeout SECS
                 statement_timeout for planning a query (default: 60), 0
                 disables the timeout
@@ -140,6 +145,23 @@ each join clause references two relations: there are no complex clauses, the
 pulled-up LATERAL subqueries have no column computed from other relations,
 and the merged columns of FULL joins (see below) are coalesce(a.x, constant).
 
+The joins of a query are either sparse or dense (by default, both kinds of
+queries are generated, --sparse or --dense generates only one kind).  In
+sparse queries, each relation is joined to a few other relations, by the
+clauses connecting the two sides of each join, and a few extra join clauses.
+Dense queries are close to a clique: there are no cross joins, an extra join
+clause is added for most of the pairs of relations not joined yet, and EXISTS
+and NOT EXISTS sublinks are correlated with many relations.  The extra join
+clauses and the sublink correlations of dense queries reference relations on
+the nullable side of an outer join non-strictly, coalesce(a.x, constant), so
+that the planner does not reduce the outer join (sparse queries mostly have
+no such extra join clauses).  The density of each query is chosen separately
+from the other random choices, so a query generated with neither option is
+the same as the query generated with the option matching its density.  Note
+that the standard join search needs a lot of time and memory to plan dense
+queries of many relations (with 12 relations, it may take tens of seconds and
+gigabytes of memory).
+
 FULL joins are generated only with --full-joins, because the planner plans
 the two sides of each FULL join as separate join problems, and the FULL join
 itself as a join problem of two relations (its two sides), which then is a
@@ -202,6 +224,7 @@ The CSV file has a row for each query, with the columns:
     join_problems               sizes of the join problems (with --verify)
     from_items                  number of FROM items
     shape                       the shape of the join trees
+    density                     sparse or dense joins
     left_joins, right_joins, full_joins, cross_joins
                                 number of joins of each type
     lateral                     number of LATERAL subqueries and functions
@@ -211,8 +234,18 @@ The CSV file has a row for each query, with the columns:
     wrappers                    number of subqueries wrapping a table
     self_joins                  number of duplicate tables
     join_clauses                number of generated join clauses
+    join_pairs                  number of pairs of relations joined by a
+                                join clause
+    max_join_pairs              number of all pairs of relations, the
+                                maximum of join_pairs (N * (N - 1) / 2)
     filters                     number of restrictions
     standard_error, lindp_error the error message (for failures)
+
+The ratio join_pairs / max_join_pairs is the density of the join graph (1 for
+a clique).  A pair of relations is joined if they're referenced by the same
+join clause (so t1.a + t2.b = t3.c joins the pairs t1-t2, t1-t3 and t2-t3),
+but pairs joined only by clauses the planner derives from equivalence classes
+(e.g. t1.id = t3.id, from t1.id = t2.id and t2.id = t3.id) are not counted.
 
 The row estimates (and so the costs) of the two plans may differ even for the
 same join order, because the planner estimates the size of a join relation

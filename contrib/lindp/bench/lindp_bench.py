@@ -52,10 +52,11 @@ CSV_FIELDS = [
     'standard_planning_ms',
     'lindp_status', 'lindp_cost', 'lindp_rows', 'lindp_planning_ms',
     'cost_ratio', 'join_problems',
-    'from_items', 'shape', 'left_joins', 'right_joins', 'full_joins',
-    'cross_joins',
+    'from_items', 'shape', 'density', 'left_joins', 'right_joins',
+    'full_joins', 'cross_joins',
     'lateral', 'functions', 'semi_joins', 'anti_joins', 'derived',
-    'wrappers', 'self_joins', 'join_clauses', 'filters',
+    'wrappers', 'self_joins', 'join_clauses', 'join_pairs', 'max_join_pairs',
+    'filters',
     'standard_error', 'lindp_error',
 ]
 
@@ -338,6 +339,7 @@ class Rel:
         self.anchor = []            # candidates for the first correlation
         self.extra = None           # extra column of a wrapper / lateral
         self.extra_expr = None
+        self.extra_rels = set()     # other relations the extra references
         self.func = None            # the function call (function)
 
     def cols(self):
@@ -432,6 +434,19 @@ class QueryGenerator:
     outer joins may reference the nullable sides of lower outer joins on
     their non-nullable side.
 
+    The joins of a query are sparse or dense (density, chosen randomly if
+    None).  In sparse queries, each relation is joined to a few other
+    relations (the join clauses connecting the sides of the joins, and a few
+    extra ones).  Dense queries are close to a clique: there are no cross
+    joins, an extra join clause is added for each pair of relations not
+    joined yet (with a high probability), and sublinks are correlated with
+    many relations.  The extra join clauses and the sublink correlations of
+    dense queries reference relations on the nullable sides of outer joins
+    non-strictly, coalesce(a.x, k), where a strict reference would reduce
+    the outer join (in sparse queries, such extra join clauses are mostly
+    skipped).  The density is chosen using a separate random number
+    generator, so a query is the same as with the density given explicitly.
+
     Without complex_clauses, each join clause references two relations: no
     complex clauses are generated, the columns of pulled-up LATERAL
     subqueries do not reference other relations, and merged columns of FULL
@@ -465,12 +480,16 @@ class QueryGenerator:
     """
 
     def __init__(self, schema, seed, nrels, num, full_joins=False,
-                 complex_clauses=True):
+                 complex_clauses=True, density=None):
         self.schema = schema
         self.nrels = nrels
         self.num = num
         self.full_joins = full_joins
         self.complex_clauses = complex_clauses
+        if density is None:
+            density = Random('lindp-bench/%d/%d/query/%d/density'
+                             % (seed, nrels, num)).choice(['sparse', 'dense'])
+        self.density = density
         self.rng = Random('lindp-bench/%d/%d/query/%d' % (seed, nrels, num))
         self.items = []             # roots of the FROM items
         self.joins = []
@@ -479,6 +498,8 @@ class QueryGenerator:
         self.blocks = []
         self.nclauses = 0
         self.nfilters = 0
+        self.pairs = set()          # pairs of relations (pos) joined
+        self.clause_rels = None     # relations referenced by the clause
         # Is there an equality with a constant already?  Two of them might
         # get into the same equivalence class, making the query constant-false.
         self.eq_const = False
@@ -523,6 +544,12 @@ class QueryGenerator:
             # without full_joins, don't draw, so that the queries are the same
             p['full'] = (rng.choice([0.05, 0.1, 0.2, 0.4])
                          if self.full_joins else 0.0)
+        # probability of an extra join clause for each pair of relations
+        # (drawn only for dense queries, so that sparse ones are the same)
+        p['dense'] = 0.0
+        if self.density == 'dense':
+            p['dense'] = rng.choice([0.6, 0.8, 1.0])
+            p['cross'] = 0.0
         return p
 
     # -- join tree helpers --------------------------------------------------
@@ -662,8 +689,14 @@ class QueryGenerator:
         Reference to a column of a relation, from a place within the given
         derived tables (outermost first).  Relations in derived tables not
         containing the place are referenced through the derived tables,
-        which expose the column as <alias>_<column>.
+        which expose the column as <alias>_<column>.  Within a join clause,
+        the relation is recorded as referenced by it (with the relations the
+        column references, for an extra column of a pulled-up subquery).
         """
+        if self.clause_rels is not None:
+            self.clause_rels.add(rel)
+            if col == 'v':
+                self.clause_rels.update(rel.extra_rels)
         if rel.kind == 'semi':
             return '%s.%s' % (rel.alias, col)
         chain = self.chain(rel.leaf)
@@ -767,6 +800,20 @@ class QueryGenerator:
 
     # -- clauses ------------------------------------------------------------
 
+    def begin_clause(self, a, b):
+        """Start recording the relations referenced by a join clause."""
+        self.clause_rels = {a, b}
+
+    def end_clause(self):
+        """The pairs of relations referenced by the join clause are joined."""
+        pos = sorted(r.pos for r in self.clause_rels)
+        for i, x in enumerate(pos):
+            self.pairs.update((x, y) for y in pos[i + 1:])
+        self.clause_rels = None
+
+    def joined(self, a, b):
+        return (min(a.pos, b.pos), max(a.pos, b.pos)) in self.pairs
+
     def join_clause(self, a, b, ref, third=None, fourth=None, equi=False,
                     own=None):
         """
@@ -779,6 +826,12 @@ class QueryGenerator:
         would substitute).  own is a subquery relation referenced from within
         the subquery, where only the columns of its table are available.
         """
+        self.begin_clause(a, b)
+        clause = self.make_join_clause(a, b, ref, third, fourth, equi, own)
+        self.end_clause()
+        return clause
+
+    def make_join_clause(self, a, b, ref, third, fourth, equi, own):
         rng = self.rng
         self.nclauses += 1
 
@@ -1048,6 +1101,11 @@ class QueryGenerator:
         oc = rng.choice(other.cols())
         x = '%s.%s' % (rel.alias, c.name)
         y = self.ref(other, oc.name, self.chain(rel.leaf))
+        if rel.flavor == 'plain':
+            # pulled up, so the clauses referencing v reference other too
+            rel.extra_rels = {other}
+            if oc.name == 'v':
+                rel.extra_rels.update(other.extra_rels)
         if rng.random() < 0.5:
             rel.extra_expr = 'coalesce(%s, %s)' % (x, y)
             rel.extra = Column('v', 'extra', min(c.lo, oc.lo),
@@ -1152,43 +1210,97 @@ class QueryGenerator:
                                     (fourth, None)])
             self.where.append(self.join_clause(a, b, ref, third, fourth))
 
-    def add_extra_clauses(self):
-        """Join clauses between random pairs of relations (cycles)."""
+    def extra_pairs(self):
+        """
+        Pairs of relations for the extra join clauses: each pair of relations
+        not joined yet with probability p['dense'] (dense joins), or a few
+        random pairs (sparse joins).
+        """
         rng = self.rng
-        if len(self.from_rels) < 2:
+        if self.p['dense']:
+            for i, a in enumerate(self.from_rels):
+                for b in self.from_rels[i + 1:]:
+                    if not self.joined(a, b) and \
+                            rng.random() < self.p['dense']:
+                        yield a, b
             return
         for _ in range(sum(1 for _ in self.from_rels
                            if rng.random() < self.p['extra'])):
             a, b = rng.sample(self.from_rels, 2)
+            yield a, b
+
+    def reduces(self, rel, join):
+        """
+        Would a strict reference to the relation in the ON clause of the join
+        (in WHERE, if join is None) reduce an outer join?
+        """
+        if join is None:
+            return self.nullable_within(rel, None)
+        if rel in self.rels_of(join.left):
+            return join.kind in ('inner', 'right') and \
+                self.nullable_within(rel, join.left)
+        return join.kind in ('inner', 'left') and \
+            self.nullable_within(rel, join.right)
+
+    def nonstrict_refs(self, ref, nullable):
+        """
+        References for a join clause of a dense query, non-strict for the
+        relations a strict reference would reduce an outer join for
+        (nullable(rel) is true), coalesce(a.x, k), and for the columns of
+        pulled-up subqueries referencing such relations.
+        """
+        def nonstrict(rel, col):
+            if nullable(rel) or \
+                    (col == 'v' and any(nullable(r) for r in rel.extra_rels)):
+                return 'coalesce(%s, %d)' % (ref(rel, col),
+                                             self.rng.randint(0, 10))
+            return ref(rel, col)
+        return nonstrict
+
+    def extra_refs(self, ref, a, b, join):
+        """
+        References for an extra join clause between relations a and b, in
+        the ON clause of the join (in WHERE, if join is None).  In a dense
+        query, the references reducing outer joins are non-strict.  Otherwise
+        a clause referencing a or b that way is added only occasionally (None
+        if it should not be added).
+        """
+        if self.p['dense']:
+            return self.nonstrict_refs(ref, lambda r: self.reduces(r, join))
+        if (self.reduces(a, join) or self.reduces(b, join)) and \
+                self.rng.random() >= self.p['nullable_ok']:
+            return None
+        return ref
+
+    def add_extra_clauses(self):
+        """Join clauses between pairs of relations (cycles)."""
+        if len(self.from_rels) < 2:
+            return
+        for a, b in self.extra_pairs():
             join = self.lca(a.leaf, b.leaf)
             if join is None:
-                if self.nullable_within(a, None) or \
-                        self.nullable_within(b, None):
-                    if rng.random() >= self.p['nullable_ok']:
-                        continue
+                ref = self.extra_refs(self.refs([]), a, b, None)
+                if ref is None:
+                    continue
                 third = self.third_rel(self.from_rels, (a, b), True)
                 fourth = self.third_rel(self.from_rels, (a, b, third), True)
-                self.where.append(self.join_clause(a, b, self.refs([]),
-                                                   third, fourth))
+                self.where.append(self.join_clause(a, b, ref, third, fourth))
                 continue
             if join.kind == 'cross':
                 continue
             if a not in self.rels_of(join.left):
                 a, b = b, a
+            ref = self.extra_refs(self.refs(self.chain(join)), a, b, join)
+            if ref is None:
+                continue
             # as in connecting_clause
             strict_left = join.kind in ('inner', 'right')
             strict_right = join.kind in ('inner', 'left')
-            if (strict_left and self.nullable_within(a, join.left)) or \
-                    (strict_right and self.nullable_within(b, join.right)):
-                if rng.random() >= self.p['nullable_ok']:
-                    continue
             third = self.third_rel(self.rels_of(join.left), (a,), strict_left,
                                    join.left)
             fourth = self.third_rel(self.rels_of(join.right), (b,),
                                     strict_right, join.right)
-            join.quals.append(self.join_clause(a, b,
-                                               self.refs(self.chain(join)),
-                                               third, fourth))
+            join.quals.append(self.join_clause(a, b, ref, third, fourth))
 
     def add_lateral_clauses(self):
         """
@@ -1269,6 +1381,11 @@ class QueryGenerator:
             host.append(block)
             avail = self.prefer_nonnullable(avail, root)
             ref = self.refs(scope)
+            if self.p['dense']:
+                # the (many) correlations do not reduce outer joins
+                ref = self.nonstrict_refs(
+                    ref, lambda r: r.kind != 'semi' and
+                    self.nullable_within(r, root))
 
             if len(block.rels) == 2:
                 block.join_qual = self.join_clause(block.rels[0],
@@ -1279,6 +1396,7 @@ class QueryGenerator:
                 outer = rng.choice(avail)
                 oref = self.merged_refs(ref, [(outer, root)])
                 self.nclauses += 1
+                self.begin_clause(inner, outer)
                 fks = [c for c in outer.table.fks() if c.ref is inner.table]
                 ifks = [c for c in inner.table.fks() if c.ref is outer.table]
                 if fks and rng.random() < self.p['fk']:
@@ -1291,12 +1409,20 @@ class QueryGenerator:
                     block.in_expr = oref(outer,
                                          rng.choice(outer.cols()).name)
                     block.in_col = rng.choice(inner.cols()).name
-            else:
-                for i in range(1 if rng.random() < 0.7 else 2):
+                self.end_clause()
+                continue
+
+            # correlation (with each relation, for dense joins)
+            corr = [(inner, outer) for inner in block.rels for outer in avail
+                    if self.p['dense'] and rng.random() < self.p['dense']]
+            for i in range(len(corr) or (1 if rng.random() < 0.7 else 2)):
+                if corr:
+                    inner, outer = corr[i]
+                else:
                     inner = rng.choice(block.rels)
                     outer = rng.choice(avail)
-                    oref = self.merged_refs(ref, [(outer, root)])
-                    block.quals.append(self.join_clause(inner, outer, oref))
+                oref = self.merged_refs(ref, [(outer, root)])
+                block.quals.append(self.join_clause(inner, outer, oref))
 
     def add_filters(self):
         """
@@ -1399,6 +1525,7 @@ class QueryGenerator:
         features = {
             'from_items': len(self.items),
             'shape': p['shape'],
+            'density': self.density,
             'left_joins': sum(1 for j in self.joins if j.kind == 'left'),
             'right_joins': sum(1 for j in self.joins if j.kind == 'right'),
             'full_joins': sum(1 for j in self.joins if j.kind == 'full'),
@@ -1415,6 +1542,8 @@ class QueryGenerator:
             'wrappers': sum(1 for r in self.from_rels if r.kind == 'wrapper'),
             'self_joins': len(tables) - len(set(tables)),
             'join_clauses': self.nclauses,
+            'join_pairs': len(self.pairs),
+            'max_join_pairs': len(rels) * (len(rels) - 1) // 2,
             'filters': self.nfilters,
         }
         return Query(self.num, sql, len(rels), features)
@@ -1497,9 +1626,9 @@ class QueryGenerator:
 
 
 def generate_query(schema, seed, nrels, num, full_joins=False,
-                   complex_clauses=True):
+                   complex_clauses=True, density=None):
     return QueryGenerator(schema, seed, nrels, num, full_joins,
-                          complex_clauses).generate()
+                          complex_clauses, density).generate()
 
 
 # ---------------------------------------------------------------------------
@@ -2057,10 +2186,11 @@ def prepare_schema(session, schema, setup, fingerprint, args):
 
 
 def description(args):
-    return 'seed %d, %d relations, %d queries%s%s' \
+    return 'seed %d, %d relations, %d queries%s%s%s' \
         % (args.seed, args.relations, args.queries,
            ', FULL joins' if args.full_joins else '',
-           '' if args.complex_clauses else ', no complex clauses')
+           '' if args.complex_clauses else ', no complex clauses',
+           ', %s joins' % args.density if args.density else '')
 
 
 def write_sql_header(out, args, schema, setup, fingerprint, settings):
@@ -2097,7 +2227,8 @@ def run_queries(args, session, schema, writer, output, sqlfile, summary):
     watchdog = 2 * args.timeout + 30 if args.timeout > 0 else None
     for num in range(1, args.queries + 1):
         query = generate_query(schema, args.seed, args.relations, num,
-                               args.full_joins, args.complex_clauses)
+                               args.full_joins, args.complex_clauses,
+                               args.density)
         if sqlfile is not None:
             write_sql_query(sqlfile, query)
         session.note('query %d/%d' % (num, args.queries))
@@ -2281,6 +2412,15 @@ def parse_args(argv):
                    action='store_false',
                    help='do not generate complex join clauses, referencing '
                    'more than two relations (e.g. t1.a + t2.b = t3.c)')
+    m = g.add_mutually_exclusive_group()
+    m.add_argument('--sparse', dest='density', action='store_const',
+                   const='sparse',
+                   help='generate only sparse joins, each relation joined to '
+                   'a few other relations (default: both sparse and dense)')
+    m.add_argument('--dense', dest='density', action='store_const',
+                   const='dense',
+                   help='generate only dense joins, each relation joined to '
+                   'many other relations (close to a clique)')
     g.add_argument('--timeout', type=int_arg(0), default=60, metavar='SECS',
                    help='statement_timeout for planning a query, 0 disables '
                    'it (default: 60)')
@@ -2357,7 +2497,8 @@ def main(argv=None):
     for num in range(1, args.queries + 1):
         write_sql_query(out, generate_query(schema, args.seed, args.relations,
                                             num, args.full_joins,
-                                            args.complex_clauses))
+                                            args.complex_clauses,
+                                            args.density))
     if out is not sys.stdout:
         out.close()
     return 0

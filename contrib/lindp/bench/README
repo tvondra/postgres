@@ -19,10 +19,10 @@ For example, to plan 100 queries joining 12 relations each:
     ./lindp_bench.py -h /tmp -p 5432 -d postgres 1 12 100
 
 The schema (and the data) and the queries are determined by the seed and the
-number of relations (and the --min-rows, --max-rows and --full-joins
-options), and do not depend on the Python version.  Query K is the same no
-matter how many queries are generated, so a run with more queries extends a
-run with fewer queries.
+number of relations (and the --min-rows, --max-rows, --full-joins and
+--no-complex-clauses options), and do not depend on the Python version.  Query
+K is the same no matter how many queries are generated, so a run with more
+queries extends a run with fewer queries.
 
 The tool requires Python 3.8 or later and psycopg2 (only --dry-run works
 without psycopg2).  The -h, -p, -U and -d options are passed to libpq (as in
@@ -47,6 +47,9 @@ Options:
     --full-joins
                 generate FULL joins too (each FULL join splits the query into
                 multiple join problems)
+    --no-complex-clauses
+                do not generate complex join clauses, referencing more than
+                two relations (e.g. t1.a + t2.b = t3.c)
     --timeout SECS
                 statement_timeout for planning a query (default: 60), 0
                 disables the timeout
@@ -123,12 +126,19 @@ query are random:
     as semi and anti joins)
   - a random number of join clauses: foreign key joins, joins on the id
     columns (equivalence classes of many relations), equalities, expressions,
-    inequalities, OR clauses, clauses referencing three relations (equalities
-    and inequalities), and non-strict clauses
+    inequalities, OR clauses, complex clauses (see below), and non-strict
+    clauses
   - extra join clauses between random relations (cyclic join graphs), also in
     ON clauses of outer joins, referencing the nullable sides of lower outer
     joins
   - restrictions on random columns
+
+Some of the join clauses are complex, referencing three or four relations
+(equalities and inequalities), with one or two relations on each side, e.g.
+t1.a + t2.b = t3.c or t1.a + t2.b = t3.c + t4.d.  With --no-complex-clauses,
+each join clause references two relations: there are no complex clauses, the
+pulled-up LATERAL subqueries have no column computed from other relations,
+and the merged columns of FULL joins (see below) are coalesce(a.x, constant).
 
 FULL joins are generated only with --full-joins, because the planner plans
 the two sides of each FULL join as separate join problems, and the FULL join

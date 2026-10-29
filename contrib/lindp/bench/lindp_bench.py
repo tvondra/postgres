@@ -427,9 +427,15 @@ class QueryGenerator:
     of the id columns, making equivalence classes of many relations), except
     that a join of a LATERAL item may be ON true, joined only by the lateral
     references.  Extra join clauses may be added anywhere, making the query
-    graph cyclic.  Join clauses may reference three relations, and the
-    clauses of outer joins may reference the nullable sides of lower outer
-    joins on their non-nullable side.
+    graph cyclic.  Some join clauses are complex, referencing three or four
+    relations (a.x + c.z = b.y, a.x + c.z = b.y + d.w), and the clauses of
+    outer joins may reference the nullable sides of lower outer joins on
+    their non-nullable side.
+
+    Without complex_clauses, each join clause references two relations: no
+    complex clauses are generated, the columns of pulled-up LATERAL
+    subqueries do not reference other relations, and merged columns of FULL
+    joins (see below) are coalesce(a.x, k).
 
     All the subqueries and sublinks are pulled up by the planner, and so with
     the collapse limits set high enough, the query is a single join problem
@@ -458,11 +464,13 @@ class QueryGenerator:
     allowed).
     """
 
-    def __init__(self, schema, seed, nrels, num, full_joins=False):
+    def __init__(self, schema, seed, nrels, num, full_joins=False,
+                 complex_clauses=True):
         self.schema = schema
         self.nrels = nrels
         self.num = num
         self.full_joins = full_joins
+        self.complex_clauses = complex_clauses
         self.rng = Random('lindp-bench/%d/%d/query/%d' % (seed, nrels, num))
         self.items = []             # roots of the FROM items
         self.joins = []
@@ -684,10 +692,13 @@ class QueryGenerator:
 
     def third_rel(self, rels, exclude, strict, root=None):
         """
-        A random relation (not excluded) for the third relation of a join
-        clause, preferably not nullable within the subtree (or anywhere, if
-        root is None) for a strict clause.  None if there's no such relation.
+        A random relation (not excluded) for the third or fourth relation of
+        a complex join clause, preferably not nullable within the subtree (or
+        anywhere, if root is None) for a strict clause.  None if there's no
+        such relation, or without complex clauses.
         """
+        if not self.complex_clauses:
+            return None
         others = [r for r in rels if r not in exclude]
         if others and strict:
             others = self.prefer_nonnullable(others, root)
@@ -716,6 +727,8 @@ class QueryGenerator:
         coalesce(a.x, b.y) with b on the other side of the FULL join (like the
         columns merged by FULL JOIN ... USING), so that the clause does not
         reduce the FULL join to a left or inner join (except occasionally).
+        Without complex clauses, the merged columns are coalesce(a.x, k), so
+        that the clause does not reference more relations.
         """
         if not self.full_joins:
             return ref
@@ -734,6 +747,9 @@ class QueryGenerator:
             other = partners.get(rel)
             if other is None:
                 return ref(rel, col)
+            if not self.complex_clauses:
+                return 'coalesce(%s, %d)' % (ref(rel, col),
+                                             self.rng.randint(0, 10))
             names = [c.name for c in other.cols()]
             ocol = col if col in names else self.rng.choice(names)
             return 'coalesce(%s, %s)' % (ref(rel, col), ref(other, ocol))
@@ -751,15 +767,17 @@ class QueryGenerator:
 
     # -- clauses ------------------------------------------------------------
 
-    def join_clause(self, a, b, ref, third=None, equi=False, own=None):
+    def join_clause(self, a, b, ref, third=None, fourth=None, equi=False,
+                    own=None):
         """
         A join clause between relations a and b (a foreign key join, an
-        equality or something else), optionally referencing a third relation
-        (on the side of a).  ref(rel, column) produces the references.  With
-        equi, the clause is a hash-joinable equality of expressions of a and
-        b (not of constant columns, which the planner would substitute).  own
-        is a subquery relation referenced from within the subquery, where
-        only the columns of its table are available.
+        equality or something else).  It may be a complex clause, referencing
+        a third relation (on the side of a) and possibly a fourth one (on the
+        side of b), e.g. a.x + c.z = b.y + d.w.  ref(rel, column) produces
+        the references.  With equi, the clause is a hash-joinable equality of
+        expressions of a and b (not of constant columns, which the planner
+        would substitute).  own is a subquery relation referenced from within
+        the subquery, where only the columns of its table are available.
         """
         rng = self.rng
         self.nclauses += 1
@@ -805,6 +823,8 @@ class QueryGenerator:
             return '(%s = %s OR %s = %s)' % (x, y, x2, y2)
         if kind == 3 and third is not None:
             z = ref(third, rng.choice(cols(third)).name)
+            if fourth is not None and rng.random() < 0.5:
+                y = '%s + %s' % (y, ref(fourth, rng.choice(cols(fourth)).name))
             op = '='
             if not equi and rng.random() < 0.3:
                 op = rng.choice(['<', '<=', '>', '>=', '<>'])
@@ -958,7 +978,10 @@ class QueryGenerator:
                 rel.flavor = rng.choice(['plain', 'offset', 'offset', 'limit',
                                          'agg'])
                 rel.anchor = self.correlated(rel.leaf, rel.visible)
-                if rel.flavor != 'agg' and rng.random() < 0.3:
+                # the extra column of a pulled-up subquery references another
+                # relation, making the clauses referencing it complex
+                if rel.flavor != 'agg' and rng.random() < 0.3 and \
+                        (self.complex_clauses or rel.flavor != 'plain'):
                     self.lateral_extra(rel)
             elif rng.random() < self.p['wrapper']:
                 rel.kind = 'wrapper'
@@ -1098,6 +1121,7 @@ class QueryGenerator:
         else:
             a, b = rng.choice(lc), rng.choice(rc)
         third = self.third_rel(left, (a,), strict_left, join.left)
+        fourth = self.third_rel(right, (b,), strict_right, join.right)
 
         # strict references to the nullable side of the join (to both sides
         # of an inner join) would reduce the FULL joins within it
@@ -1105,9 +1129,9 @@ class QueryGenerator:
         if strict_left:
             places += [(a, join.left), (third, join.left)]
         if strict_right:
-            places.append((b, join.right))
+            places += [(b, join.right), (fourth, join.right)]
         ref = self.merged_refs(self.refs(self.chain(join)), places)
-        return self.join_clause(a, b, ref, third, equi)
+        return self.join_clause(a, b, ref, third, fourth, equi)
 
     def connect_items(self):
         """Join clauses (in WHERE) connecting the FROM items."""
@@ -1119,12 +1143,14 @@ class QueryGenerator:
             for item in self.items[:i]:
                 left.extend(self.rels_of(item))
             a = rng.choice(self.prefer_nonnullable(left, None))
-            b = rng.choice(self.prefer_nonnullable(self.rels_of(self.items[i]),
-                                                   None))
+            right = self.rels_of(self.items[i])
+            b = rng.choice(self.prefer_nonnullable(right, None))
             third = self.third_rel(left, (a,), True)
+            fourth = self.third_rel(right, (b,), True)
             ref = self.merged_refs(self.refs([]),
-                                   [(a, None), (b, None), (third, None)])
-            self.where.append(self.join_clause(a, b, ref, third))
+                                   [(a, None), (b, None), (third, None),
+                                    (fourth, None)])
+            self.where.append(self.join_clause(a, b, ref, third, fourth))
 
     def add_extra_clauses(self):
         """Join clauses between random pairs of relations (cycles)."""
@@ -1141,8 +1167,9 @@ class QueryGenerator:
                     if rng.random() >= self.p['nullable_ok']:
                         continue
                 third = self.third_rel(self.from_rels, (a, b), True)
+                fourth = self.third_rel(self.from_rels, (a, b, third), True)
                 self.where.append(self.join_clause(a, b, self.refs([]),
-                                                   third))
+                                                   third, fourth))
                 continue
             if join.kind == 'cross':
                 continue
@@ -1157,9 +1184,11 @@ class QueryGenerator:
                     continue
             third = self.third_rel(self.rels_of(join.left), (a,), strict_left,
                                    join.left)
+            fourth = self.third_rel(self.rels_of(join.right), (b,),
+                                    strict_right, join.right)
             join.quals.append(self.join_clause(a, b,
                                                self.refs(self.chain(join)),
-                                               third))
+                                               third, fourth))
 
     def add_lateral_clauses(self):
         """
@@ -1181,8 +1210,9 @@ class QueryGenerator:
             for i in range(1 if rng.random() < 0.7 else 2):
                 other = rng.choice(rel.anchor if i == 0 else rel.visible)
                 third = self.third_rel(rel.visible, (other,), False)
+                fourth = self.third_rel(rel.visible, (other, third), False)
                 rel.quals.append(self.join_clause(rel, other, lref, third,
-                                                  own=rel))
+                                                  fourth, own=rel))
 
         for d in self.derived:
             if not d.lateral:
@@ -1201,8 +1231,9 @@ class QueryGenerator:
                 other = rng.choice(d.anchor if i == 0 else d.visible)
                 a = rng.choice(self.prefer_nonnullable(inner, d.child))
                 third = self.third_rel(d.visible, (other,), False)
+                fourth = self.third_rel(d.visible, (other, third), False)
                 ref = self.merged_refs(dref, [(a, d.child)])
-                d.quals.append(self.join_clause(a, other, ref, third))
+                d.quals.append(self.join_clause(a, other, ref, third, fourth))
 
     def add_semi_blocks(self):
         """Sublinks pulled up as semi and anti joins."""
@@ -1465,8 +1496,10 @@ class QueryGenerator:
         return sql
 
 
-def generate_query(schema, seed, nrels, num, full_joins=False):
-    return QueryGenerator(schema, seed, nrels, num, full_joins).generate()
+def generate_query(schema, seed, nrels, num, full_joins=False,
+                   complex_clauses=True):
+    return QueryGenerator(schema, seed, nrels, num, full_joins,
+                          complex_clauses).generate()
 
 
 # ---------------------------------------------------------------------------
@@ -2024,9 +2057,10 @@ def prepare_schema(session, schema, setup, fingerprint, args):
 
 
 def description(args):
-    return 'seed %d, %d relations, %d queries%s' \
+    return 'seed %d, %d relations, %d queries%s%s' \
         % (args.seed, args.relations, args.queries,
-           ', FULL joins' if args.full_joins else '')
+           ', FULL joins' if args.full_joins else '',
+           '' if args.complex_clauses else ', no complex clauses')
 
 
 def write_sql_header(out, args, schema, setup, fingerprint, settings):
@@ -2063,7 +2097,7 @@ def run_queries(args, session, schema, writer, output, sqlfile, summary):
     watchdog = 2 * args.timeout + 30 if args.timeout > 0 else None
     for num in range(1, args.queries + 1):
         query = generate_query(schema, args.seed, args.relations, num,
-                               args.full_joins)
+                               args.full_joins, args.complex_clauses)
         if sqlfile is not None:
             write_sql_query(sqlfile, query)
         session.note('query %d/%d' % (num, args.queries))
@@ -2243,6 +2277,10 @@ def parse_args(argv):
     g.add_argument('--full-joins', action='store_true',
                    help='generate FULL joins too (each FULL join splits the '
                    'query into multiple join problems)')
+    g.add_argument('--no-complex-clauses', dest='complex_clauses',
+                   action='store_false',
+                   help='do not generate complex join clauses, referencing '
+                   'more than two relations (e.g. t1.a + t2.b = t3.c)')
     g.add_argument('--timeout', type=int_arg(0), default=60, metavar='SECS',
                    help='statement_timeout for planning a query, 0 disables '
                    'it (default: 60)')
@@ -2318,7 +2356,8 @@ def main(argv=None):
     write_sql_header(out, args, schema, setup, fingerprint, settings)
     for num in range(1, args.queries + 1):
         write_sql_query(out, generate_query(schema, args.seed, args.relations,
-                                            num, args.full_joins))
+                                            num, args.full_joins,
+                                            args.complex_clauses))
     if out is not sys.stdout:
         out.close()
     return 0

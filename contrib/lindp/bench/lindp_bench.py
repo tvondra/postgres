@@ -54,8 +54,8 @@ CSV_FIELDS = [
     'cost_ratio', 'join_problems',
     'from_items', 'shape', 'left_joins', 'right_joins', 'full_joins',
     'cross_joins',
-    'lateral', 'semi_joins', 'anti_joins', 'derived', 'wrappers',
-    'self_joins', 'join_clauses', 'filters',
+    'lateral', 'functions', 'semi_joins', 'anti_joins', 'derived',
+    'wrappers', 'self_joins', 'join_clauses', 'filters',
     'standard_error', 'lindp_error',
 ]
 
@@ -308,21 +308,37 @@ def schema_fingerprint(stmts):
 # Queries
 # ---------------------------------------------------------------------------
 
+class SetFunction:
+    """
+    generate_series() in FROM, in place of a table: a single column v, and no
+    foreign keys.
+    """
+
+    def __init__(self, column):
+        self.columns = [column]
+
+    @staticmethod
+    def fks():
+        return []
+
+
 class Rel:
     """A relation (range table entry) of a generated query."""
 
     def __init__(self, table):
-        self.table = table
+        self.table = table          # Table (SetFunction for a function)
         self.alias = None
         self.pos = 0
-        self.kind = 'plain'         # plain, wrapper, lateral or semi
-        self.flavor = None          # kind of the lateral subquery
+        self.kind = 'plain'         # plain, wrapper, lateral, function or semi
+        self.flavor = None          # kind of the lateral subquery / function
         self.leaf = None            # Leaf of the join tree (not for semi)
         self.block = None           # SemiBlock (semi)
         self.quals = []             # quals of the wrapper / lateral subquery
         self.visible = []           # relations visible to a lateral subquery
-        self.extra = None           # extra column of a wrapper
+        self.anchor = []            # candidates for the first correlation
+        self.extra = None           # extra column of a wrapper / lateral
         self.extra_expr = None
+        self.func = None            # the function call (function)
 
     def cols(self):
         if self.extra is not None:
@@ -346,18 +362,26 @@ class Join(Node):
         self.left = left
         self.right = right
         self.quals = []
+        self.on_true = False        # no clause connecting the two sides
         left.parent = self
         right.parent = self
 
 
 class Derived(Node):
-    """A subquery in FROM (pulled up by the planner) wrapping a join tree."""
+    """
+    A subquery in FROM (pulled up by the planner) wrapping a join tree,
+    possibly LATERAL.
+    """
 
     def __init__(self, alias, child):
         self.alias = alias
         self.child = child
         self.quals = []
         self.exposed = []           # (rel, column name) exposed by it
+        self.lateral = False
+        self.visible = []           # relations it may reference (LATERAL)
+        self.anchor = []            # candidates for the first correlation
+        self.refs = []              # relations it references (LATERAL)
         child.parent = self
 
 
@@ -393,17 +417,30 @@ class QueryGenerator:
     in ON clauses (EXISTS, NOT EXISTS, IN), which the planner turns into semi
     and anti joins.  The FROM clause has one or more items, each a random join
     tree (left-deep, right-deep, bushy) of inner, left, right and cross joins.
-    Leaves of the trees are tables, simple subqueries (pulled up by the
-    planner), and LATERAL subqueries (pulled up or not).  Subtrees may be
-    wrapped in subqueries (pulled up by the planner).  Each join gets a clause
-    connecting its two sides (preferably a foreign key join), and extra join
-    clauses may be added anywhere, making the query graph cyclic.
+    Leaves of the trees are tables (sometimes many copies of the same table),
+    set-returning functions (LATERAL or not), simple subqueries (pulled up by
+    the planner), and LATERAL subqueries (pulled up or not), whose output may
+    reference another relation (a lateral PlaceHolderVar, when pulled up to
+    the nullable side of an outer join).  Subtrees may be wrapped in
+    subqueries (pulled up by the planner), LATERAL ones too.  Each join gets a
+    clause connecting its two sides (preferably a foreign key join, or a join
+    of the id columns, making equivalence classes of many relations), except
+    that a join of a LATERAL item may be ON true, joined only by the lateral
+    references.  Extra join clauses may be added anywhere, making the query
+    graph cyclic.  Join clauses may reference three relations, and the
+    clauses of outer joins may reference the nullable sides of lower outer
+    joins on their non-nullable side.
 
     All the subqueries and sublinks are pulled up by the planner, and so with
     the collapse limits set high enough, the query is a single join problem
     of all its relations.  Lateral subqueries with OFFSET 0, LIMIT or
     aggregates are planned separately, but contain only a single table, and
-    count as one relation of the join problem.
+    count as one relation of the join problem.  LATERAL subqueries wrapping
+    joins reference only relations within the lowest outer join containing
+    them (the planner would not pull them up otherwise), and semi and anti
+    joins count as outer joins in this regard.  So they have no sublinks in
+    WHERE, and sublinks in ON clauses above them are put there only if the
+    semi or anti join includes the relations they reference.
 
     FULL joins are generated only with full_joins, because the planner plans
     the two sides of each FULL join as separate join problems, and the FULL
@@ -449,10 +486,13 @@ class QueryGenerator:
             'pairing': rng.choice(['random', 'star', 'chain']),
             'walk': rng.random() < 0.6,
             'fk': rng.choice([0.5, 0.8, 0.95]),
+            'key': rng.choice([0.0, 0.0, 0.3, 0.8]),
             'dup': rng.choice([0.0, 0.05, 0.15]),
+            'ties': rng.choice([0.5, 0.9]) if rng.random() < 0.1 else 0.0,
             'extra': rng.choice([0.0, 0.1, 0.3, 0.6]),
             'multi': rng.choice([0.0, 0.1, 0.3]),
             'odd': rng.choice([0.0, 0.1, 0.25]),
+            'hyper': rng.choice([0.0, 0.0, 0.1, 0.3]),
             'filter': rng.choice([0.1, 0.3, 0.6]),
             'nullable_ok': rng.choice([0.0, 0.05, 0.2]),
             'order_by': rng.random() < 0.1,
@@ -460,7 +500,8 @@ class QueryGenerator:
         if rng.random() < 0.25:
             # plain inner joins
             p.update(outer=0.0, right=0.0, cross=0.0, lateral=0.0, semi=0.0,
-                     wrapper=0.0, derived=0.0, items=0.0, full=0.0)
+                     wrapper=0.0, derived=0.0, items=0.0, function=0.0,
+                     full=0.0)
         else:
             p.update(outer=rng.choice([0.0, 0.1, 0.3, 0.5]),
                      right=rng.choice([0.0, 0.3, 0.5]),
@@ -469,7 +510,8 @@ class QueryGenerator:
                      semi=rng.choice([0.0, 0.1, 0.2]),
                      wrapper=rng.choice([0.0, 0.1, 0.3]),
                      derived=rng.choice([0.0, 0.1, 0.3]),
-                     items=rng.choice([0.0, 0.2, 0.5]))
+                     items=rng.choice([0.0, 0.2, 0.5]),
+                     function=rng.choice([0.0, 0.0, 0.05, 0.15]))
             # without full_joins, don't draw, so that the queries are the same
             p['full'] = (rng.choice([0.05, 0.1, 0.2, 0.4])
                          if self.full_joins else 0.0)
@@ -518,6 +560,44 @@ class QueryGenerator:
         return False
 
     @staticmethod
+    def lowest_outer_join(node):
+        """
+        The lowest outer join containing the node (on either side), within
+        the innermost derived table containing it.  None if there's none.
+        """
+        while node.parent is not None:
+            parent = node.parent
+            if isinstance(parent, Derived):
+                return None
+            if parent.kind in ('left', 'right', 'full'):
+                return parent
+            node = parent
+        return None
+
+    @staticmethod
+    def semi_wrapped(join):
+        """
+        The subtree a sublink in the ON clause of the (inner, left or right)
+        join is pulled up above, as a semi or anti join: the join itself, or
+        its nullable side.
+        """
+        if join.kind == 'left':
+            return join.right
+        if join.kind == 'right':
+            return join.left
+        return join
+
+    def semi_safe(self, node):
+        """
+        Can a semi or anti join be placed above the node?  The planner would
+        not pull up LATERAL derived tables within it, referencing relations
+        outside of it (a semi or anti join is an outer join in this regard).
+        """
+        within = self.rels_of(node)
+        return all(r in within for d in self.derived
+                   if d.lateral and self.lca(node, d) is node for r in d.refs)
+
+    @staticmethod
     def lca(a, b):
         ancestors = set()
         node = a
@@ -555,6 +635,20 @@ class QueryGenerator:
             visible.extend(self.rels_of(item))
         return visible
 
+    def correlated(self, node, visible):
+        """
+        Relations for the first correlation of a LATERAL item in the node.
+        If the item is the right side of an inner or left join, the join
+        sometimes gets no join clause (ON true), and the first correlation
+        then references the left side of the join.
+        """
+        join = node.parent
+        if isinstance(join, Join) and node is join.right and \
+                join.kind in ('inner', 'left') and self.rng.random() < 0.5:
+            join.on_true = True
+            return self.rels_of(join.left)
+        return visible
+
     def ref(self, rel, col, scope):
         """
         Reference to a column of a relation, from a place within the given
@@ -587,6 +681,17 @@ class QueryGenerator:
         if ok and self.rng.random() >= self.p['nullable_ok']:
             return ok
         return rels
+
+    def third_rel(self, rels, exclude, strict, root=None):
+        """
+        A random relation (not excluded) for the third relation of a join
+        clause, preferably not nullable within the subtree (or anywhere, if
+        root is None) for a strict clause.  None if there's no such relation.
+        """
+        others = [r for r in rels if r not in exclude]
+        if others and strict:
+            others = self.prefer_nonnullable(others, root)
+        return self.rng.choice(others) if others else None
 
     def full_partner(self, rel, root):
         """
@@ -639,18 +744,28 @@ class QueryGenerator:
         return any(c.ref is b.table for c in a.table.fks()) or \
             any(c.ref is a.table for c in b.table.fks())
 
+    @staticmethod
+    def key(rel):
+        """The key column of the relation (id, or v of a function)."""
+        return rel.table.columns[0].name
+
     # -- clauses ------------------------------------------------------------
 
-    def join_clause(self, a, b, ref, third=None, equi=False):
+    def join_clause(self, a, b, ref, third=None, equi=False, own=None):
         """
         A join clause between relations a and b (a foreign key join, an
         equality or something else), optionally referencing a third relation
         (on the side of a).  ref(rel, column) produces the references.  With
         equi, the clause is a hash-joinable equality of expressions of a and
-        b (not of constant columns, which the planner would substitute).
+        b (not of constant columns, which the planner would substitute).  own
+        is a subquery relation referenced from within the subquery, where
+        only the columns of its table are available.
         """
         rng = self.rng
         self.nclauses += 1
+
+        def cols(rel):
+            return rel.table.columns if rel is own else rel.cols()
 
         fks = [(c, False) for c in a.table.fks() if c.ref is b.table] + \
             [(c, True) for c in b.table.fks() if c.ref is a.table]
@@ -659,17 +774,21 @@ class QueryGenerator:
             if reverse:
                 return '%s = %s' % (ref(b, c.name), ref(a, 'id'))
             return '%s = %s' % (ref(a, c.name), ref(b, 'id'))
+        if rng.random() < self.p['key']:
+            return '%s = %s' % (ref(a, self.key(a)), ref(b, self.key(b)))
 
-        acols, bcols = a.cols(), b.cols()
+        acols, bcols = cols(a), cols(b)
         if equi:
             acols = [c for c in acols if c.kind != 'const']
             bcols = [c for c in bcols if c.kind != 'const']
         x = ref(a, rng.choice(acols).name)
         y = ref(b, rng.choice(bcols).name)
-        if rng.random() >= self.p['odd']:
+        if third is not None and rng.random() < self.p['hyper']:
+            kind = 3
+        elif rng.random() >= self.p['odd']:
             return '%s = %s' % (x, y)
-
-        kind = rng.choice([0, 3, 4]) if equi else rng.randrange(6)
+        else:
+            kind = rng.choice([0, 3, 4]) if equi else rng.randrange(6)
         if kind == 0:
             if rng.random() < 0.5:
                 return '%s = %s + %d' % (x, y, rng.randint(1, 10))
@@ -681,12 +800,15 @@ class QueryGenerator:
             k = rng.randint(1, 100)
             return '%s BETWEEN %s - %d AND %s + %d' % (x, y, k, y, k)
         if kind == 2:
-            x2 = ref(a, rng.choice(a.cols()).name)
-            y2 = ref(b, rng.choice(b.cols()).name)
+            x2 = ref(a, rng.choice(cols(a)).name)
+            y2 = ref(b, rng.choice(cols(b)).name)
             return '(%s = %s OR %s = %s)' % (x, y, x2, y2)
         if kind == 3 and third is not None:
-            z = ref(third, rng.choice(third.cols()).name)
-            return '%s + %s = %s' % (x, z, y)
+            z = ref(third, rng.choice(cols(third)).name)
+            op = '='
+            if not equi and rng.random() < 0.3:
+                op = rng.choice(['<', '<=', '>', '>=', '<>'])
+            return '%s + %s %s %s' % (x, z, op, y)
         if kind == 4:
             return 'coalesce(%s, %d) = %s' % (x, rng.randint(0, 10), y)
         if kind == 5:
@@ -739,6 +861,13 @@ class QueryGenerator:
         for i in range(len(tables)):
             if rng.random() < self.p['dup']:
                 tables[i] = rng.choice(self.schema.tables)
+        if self.p['ties']:
+            # many copies of one or two tables (ties between join orders)
+            pool = rng.sample(self.schema.tables,
+                              min(rng.randint(1, 2), len(self.schema.tables)))
+            for i in range(len(tables)):
+                if rng.random() < self.p['ties']:
+                    tables[i] = rng.choice(pool)
         rels = [Rel(t) for t in tables]
 
         # order the relations by a random walk on the foreign keys
@@ -822,10 +951,15 @@ class QueryGenerator:
         rng = self.rng
         for rel in self.from_rels:
             rel.visible = self.visible_rels(rel.leaf)
-            if rel.visible and rng.random() < self.p['lateral']:
+            if rng.random() < self.p['function']:
+                self.make_function(rel)
+            elif rel.visible and rng.random() < self.p['lateral']:
                 rel.kind = 'lateral'
                 rel.flavor = rng.choice(['plain', 'offset', 'offset', 'limit',
                                          'agg'])
+                rel.anchor = self.correlated(rel.leaf, rel.visible)
+                if rel.flavor != 'agg' and rng.random() < 0.3:
+                    self.lateral_extra(rel)
             elif rng.random() < self.p['wrapper']:
                 rel.kind = 'wrapper'
                 attrs = [c for c in rel.table.columns if c.kind == 'attr']
@@ -851,14 +985,81 @@ class QueryGenerator:
                     rel.extra_expr = '%s.%s' % (rel.alias, c.name)
                     rel.extra = Column('v', 'extra', c.lo, c.hi, c.nullable)
 
+    def make_function(self, rel):
+        """
+        Replace the table by generate_series() with a column v: a LATERAL one
+        with an argument referencing a visible relation (estimated at 1000
+        rows), or one with constant arguments (estimated exactly).
+        """
+        rng = self.rng
+        rel.kind = 'function'
+        if rel.visible and rng.random() < 0.7:
+            rel.flavor = 'lateral'
+            rel.anchor = self.correlated(rel.leaf, rel.visible)
+            other = rng.choice(rel.anchor)
+            c = rng.choice(other.cols())
+            x = self.ref(other, c.name, self.chain(rel.leaf))
+            if rng.random() < 0.5:
+                rel.func = 'LATERAL generate_series(1, %s)' % x
+                lo, hi = 1, max(c.hi, 1)
+            else:
+                k = rng.randint(0, 10)
+                rel.func = 'LATERAL generate_series(%s, %s + %d)' % (x, x, k)
+                lo, hi = c.lo, c.hi + k
+        else:
+            rel.flavor = 'constant'
+            lo = 1
+            hi = int(round(math.exp(rng.uniform(0, math.log(10000)))))
+            rel.func = 'generate_series(1, %d)' % hi
+        rel.table = SetFunction(Column('v', 'attr', lo, hi, False))
+
+    def lateral_extra(self, rel):
+        """
+        An extra column v of a LATERAL subquery, referencing a visible
+        relation (a PlaceHolderVar, when pulled up to the nullable side of an
+        outer join).
+        """
+        rng = self.rng
+        other = rng.choice(rel.visible)
+        c = rng.choice(rel.table.columns)
+        oc = rng.choice(other.cols())
+        x = '%s.%s' % (rel.alias, c.name)
+        y = self.ref(other, oc.name, self.chain(rel.leaf))
+        if rng.random() < 0.5:
+            rel.extra_expr = 'coalesce(%s, %s)' % (x, y)
+            rel.extra = Column('v', 'extra', min(c.lo, oc.lo),
+                               max(c.hi, oc.hi), c.nullable and oc.nullable)
+        else:
+            rel.extra_expr = '%s + %s' % (x, y)
+            rel.extra = Column('v', 'extra', c.lo + oc.lo, c.hi + oc.hi,
+                               c.nullable or oc.nullable)
+
+    def choose_lateral_derived(self):
+        """
+        Make some derived tables LATERAL.  They reference only relations
+        within the lowest outer join containing them, so that the planner
+        pulls them up (instead of planning them as separate join problems).
+        """
+        for d in self.derived:
+            visible = self.visible_rels(d)
+            oj = self.lowest_outer_join(d)
+            if oj is not None:
+                within = self.rels_of(oj)
+                visible = [r for r in visible if r in within]
+            if visible and self.rng.random() < self.p['lateral']:
+                d.lateral = True
+                d.visible = visible
+                d.anchor = self.correlated(d, visible)
+
     def connect_joins(self):
         """
         A clause connecting the two sides of each (non-cross) join, a
-        hash-joinable one first for FULL joins.
+        hash-joinable one first for FULL joins.  Joins of LATERAL items with
+        on_true get none (they're joined by the lateral references).
         """
         rng = self.rng
         for join in self.joins:
-            if join.kind == 'cross':
+            if join.kind == 'cross' or join.on_true:
                 continue
             nclauses = 1
             while rng.random() < self.p['multi'] and nclauses < 4:
@@ -873,8 +1074,16 @@ class QueryGenerator:
         rng = self.rng
         left = self.rels_of(join.left)
         right = self.rels_of(join.right)
-        lc = self.prefer_nonnullable(left, join.left)
-        rc = self.prefer_nonnullable(right, join.right)
+
+        # Strict references to the nullable side of a lower outer join reduce
+        # it, except for references to the non-nullable side of an outer join
+        # (e.g. the clause of a left join may reference the nullable side of
+        # a lower left join on its left side).
+        strict_left = join.kind in ('inner', 'right')
+        strict_right = join.kind in ('inner', 'left')
+        lc = self.prefer_nonnullable(left, join.left) if strict_left else left
+        rc = (self.prefer_nonnullable(right, join.right) if strict_right
+              else right)
 
         pairing = self.p['pairing']
         if pairing == 'star':
@@ -888,18 +1097,14 @@ class QueryGenerator:
             a, b = rng.choice(pairs)
         else:
             a, b = rng.choice(lc), rng.choice(rc)
-
-        others = [r for r in left if r is not a]
-        if others:
-            others = self.prefer_nonnullable(others, join.left)
-        third = rng.choice(others) if others else None
+        third = self.third_rel(left, (a,), strict_left, join.left)
 
         # strict references to the nullable side of the join (to both sides
         # of an inner join) would reduce the FULL joins within it
         places = []
-        if join.kind in ('inner', 'right'):
+        if strict_left:
             places += [(a, join.left), (third, join.left)]
-        if join.kind in ('inner', 'left'):
+        if strict_right:
             places.append((b, join.right))
         ref = self.merged_refs(self.refs(self.chain(join)), places)
         return self.join_clause(a, b, ref, third, equi)
@@ -916,8 +1121,10 @@ class QueryGenerator:
             a = rng.choice(self.prefer_nonnullable(left, None))
             b = rng.choice(self.prefer_nonnullable(self.rels_of(self.items[i]),
                                                    None))
-            ref = self.merged_refs(self.refs([]), [(a, None), (b, None)])
-            self.where.append(self.join_clause(a, b, ref))
+            third = self.third_rel(left, (a,), True)
+            ref = self.merged_refs(self.refs([]),
+                                   [(a, None), (b, None), (third, None)])
+            self.where.append(self.join_clause(a, b, ref, third))
 
     def add_extra_clauses(self):
         """Join clauses between random pairs of relations (cycles)."""
@@ -933,35 +1140,69 @@ class QueryGenerator:
                         self.nullable_within(b, None):
                     if rng.random() >= self.p['nullable_ok']:
                         continue
-                self.where.append(self.join_clause(a, b, self.refs([])))
+                third = self.third_rel(self.from_rels, (a, b), True)
+                self.where.append(self.join_clause(a, b, self.refs([]),
+                                                   third))
                 continue
             if join.kind == 'cross':
                 continue
             if a not in self.rels_of(join.left):
                 a, b = b, a
-            if self.nullable_within(a, join.left) or \
-                    self.nullable_within(b, join.right):
+            # as in connecting_clause
+            strict_left = join.kind in ('inner', 'right')
+            strict_right = join.kind in ('inner', 'left')
+            if (strict_left and self.nullable_within(a, join.left)) or \
+                    (strict_right and self.nullable_within(b, join.right)):
                 if rng.random() >= self.p['nullable_ok']:
                     continue
+            third = self.third_rel(self.rels_of(join.left), (a,), strict_left,
+                                   join.left)
             join.quals.append(self.join_clause(a, b,
-                                               self.refs(self.chain(join))))
+                                               self.refs(self.chain(join)),
+                                               third))
 
     def add_lateral_clauses(self):
-        """Correlation of the lateral subqueries."""
+        """
+        Correlation of the LATERAL subqueries (the first one referencing the
+        anchor relations).  The correlation of a LATERAL derived table goes
+        into its WHERE clause.
+        """
         rng = self.rng
         for rel in self.from_rels:
             if rel.kind != 'lateral':
                 continue
             scope = self.chain(rel.leaf)
+
+            def lref(r, col, rel=rel, scope=scope):
+                if r is rel:
+                    return '%s.%s' % (rel.alias, col)
+                return self.ref(r, col, scope)
+
             for i in range(1 if rng.random() < 0.7 else 2):
-                other = rng.choice(rel.visible)
+                other = rng.choice(rel.anchor if i == 0 else rel.visible)
+                third = self.third_rel(rel.visible, (other,), False)
+                rel.quals.append(self.join_clause(rel, other, lref, third,
+                                                  own=rel))
 
-                def ref(r, col, rel=rel, scope=scope):
-                    if r is rel:
-                        return '%s.%s' % (rel.alias, col)
-                    return self.ref(r, col, scope)
+        for d in self.derived:
+            if not d.lateral:
+                continue
+            scope = self.chain(d)
+            inner = self.rels_of(d.child)
 
-                rel.quals.append(self.join_clause(rel, other, ref))
+            def dref(r, col, d=d, scope=scope, inner=inner):
+                if r in inner:
+                    return self.ref(r, col, scope + [d])
+                if r not in d.refs:
+                    d.refs.append(r)
+                return self.ref(r, col, scope)
+
+            for i in range(1 if rng.random() < 0.7 else 2):
+                other = rng.choice(d.anchor if i == 0 else d.visible)
+                a = rng.choice(self.prefer_nonnullable(inner, d.child))
+                third = self.third_rel(d.visible, (other,), False)
+                ref = self.merged_refs(dref, [(a, d.child)])
+                d.quals.append(self.join_clause(a, other, ref, third))
 
     def add_semi_blocks(self):
         """Sublinks pulled up as semi and anti joins."""
@@ -978,19 +1219,17 @@ class QueryGenerator:
 
             # where to put the sublink, and which relations it can reference
             # (sublinks in ON clauses of FULL joins are not pulled up)
-            joins = [j for j in self.joins if j.kind not in ('cross', 'full')]
+            joins = [j for j in self.joins if j.kind not in ('cross', 'full')
+                     and self.semi_safe(self.semi_wrapped(j))]
+            derived = [d for d in self.derived if not d.lateral]
             t = rng.random()
             if joins and t < 0.25:
                 join = rng.choice(joins)
-                if join.kind == 'inner':
-                    avail, root = self.rels_of(join), join
-                elif join.kind == 'left':
-                    avail, root = self.rels_of(join.right), join.right
-                else:
-                    avail, root = self.rels_of(join.left), join.left
+                root = self.semi_wrapped(join)
+                avail = self.rels_of(root)
                 host, scope = join.quals, self.chain(join)
-            elif self.derived and t < 0.35:
-                d = rng.choice(self.derived)
+            elif derived and t < 0.35:
+                d = rng.choice(derived)
                 avail, root = self.rels_of(d.child), d.child
                 host, scope = d.quals, self.chain(d) + [d]
             else:
@@ -1100,6 +1339,7 @@ class QueryGenerator:
 
         self.wrap_derived()
         self.choose_leaf_kinds()
+        self.choose_lateral_derived()
         self.connect_joins()
         self.connect_items()
         self.add_extra_clauses()
@@ -1122,6 +1362,9 @@ class QueryGenerator:
             sql += '\nORDER BY %s' % ', '.join(
                 str(i + 1) for i in range(min(2, len(targets))))
 
+        lateral = [r for r in self.from_rels if r.kind == 'lateral' or
+                   (r.kind == 'function' and r.flavor == 'lateral')]
+        tables = [r.table.num for r in rels if r.kind != 'function']
         features = {
             'from_items': len(self.items),
             'shape': p['shape'],
@@ -1129,14 +1372,17 @@ class QueryGenerator:
             'right_joins': sum(1 for j in self.joins if j.kind == 'right'),
             'full_joins': sum(1 for j in self.joins if j.kind == 'full'),
             'cross_joins': sum(1 for j in self.joins if j.kind == 'cross'),
-            'lateral': sum(1 for r in self.from_rels if r.kind == 'lateral'),
+            'lateral': len(lateral) + sum(1 for d in self.derived
+                                          if d.lateral),
+            'functions': sum(1 for r in self.from_rels
+                             if r.kind == 'function'),
             'semi_joins': sum(1 for b in self.blocks
                               if b.kind != 'not exists'),
             'anti_joins': sum(1 for b in self.blocks
                               if b.kind == 'not exists'),
             'derived': len(self.derived),
             'wrappers': sum(1 for r in self.from_rels if r.kind == 'wrapper'),
-            'self_joins': len(rels) - len(set(r.table.num for r in rels)),
+            'self_joins': len(tables) - len(set(tables)),
             'join_clauses': self.nclauses,
             'filters': self.nfilters,
         }
@@ -1166,6 +1412,8 @@ class QueryGenerator:
     def render_leaf(self, rel):
         t = rel.table
         a = rel.alias
+        if rel.kind == 'function':
+            return '%s AS %s(v)' % (rel.func, a)
         where = ''
         if rel.quals:
             where = ' WHERE %s' % ' AND '.join(rel.quals)
@@ -1176,6 +1424,8 @@ class QueryGenerator:
             if rel.flavor == 'agg':
                 cols = ', '.join('min(%s.%s) AS %s' % (a, c, c) for c in
                                  [c.name for c in t.columns] + ['pad'])
+            elif rel.extra is not None:
+                cols = '%s.*, %s AS v' % (a, rel.extra_expr)
             else:
                 cols = '%s.*' % a
             tail = ''
@@ -1197,8 +1447,9 @@ class QueryGenerator:
             scope = self.chain(node) + [node]
             cols = ['%s AS %s_%s' % (self.ref(rel, col, scope), rel.alias, col)
                     for rel, col in node.exposed]
-            sql = '(SELECT %s\n%s  FROM %s' % (
-                ', '.join(cols), pad, self.render_tree(node.child, indent + 4))
+            sql = '%s(SELECT %s\n%s  FROM %s' % (
+                'LATERAL ' if node.lateral else '', ', '.join(cols), pad,
+                self.render_tree(node.child, indent + 4))
             if node.quals:
                 sql += '\n%s  WHERE %s' % (pad, ('\n%s    AND ' % pad).join(
                     self.render_qual(q) for q in node.quals))
@@ -1209,8 +1460,8 @@ class QueryGenerator:
             right = '(%s)' % right
         sql = '%s\n%s%s %s' % (left, pad, JOIN_KEYWORDS[node.kind], right)
         if node.kind != 'cross':
-            sql += ' ON %s' % ' AND '.join(self.render_qual(q)
-                                           for q in node.quals)
+            sql += ' ON %s' % (' AND '.join(self.render_qual(q)
+                                            for q in node.quals) or 'true')
         return sql
 
 

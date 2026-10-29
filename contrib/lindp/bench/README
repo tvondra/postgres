@@ -102,23 +102,32 @@ Queries
 
 Each query joins RELATIONS relations: the tables in random order (with a
 foreign key between consecutive tables, when possible), with some tables
-replaced by duplicates (self-joins).  The features of each query are random:
+replaced by duplicates (self-joins, sometimes many copies of one or two
+tables), and some replaced by set-returning functions.  The features of each
+query are random:
 
   - the shape of the join tree (left-deep, right-deep, bushy, random)
   - inner, left, right and cross joins
   - multiple items in the FROM list, joined by clauses in WHERE (or not
     joined at all, i.e. cartesian products)
-  - nested joins, and joins wrapped in subqueries (derived tables)
+  - nested joins, and joins wrapped in subqueries (derived tables), possibly
+    LATERAL (correlated in WHERE, and pulled up by the planner)
   - LATERAL subqueries, pulled up by the planner or not (OFFSET 0, LIMIT,
-    aggregates)
+    aggregates), some with a column computed from the referenced relations
+  - joins of LATERAL items with no join clause (ON true), correlated only by
+    the references to the left side
+  - generate_series() functions in FROM, LATERAL or with constant arguments
   - simple subqueries with an extra (computed or constant) column, pulled up
     by the planner (with PlaceHolderVars under outer joins)
   - EXISTS, NOT EXISTS and IN sublinks, in WHERE and in ON clauses (pulled up
     as semi and anti joins)
-  - a random number of join clauses: foreign key joins, equalities,
-    expressions, inequalities, OR clauses, clauses referencing three
-    relations, and non-strict clauses
-  - extra join clauses between random relations (cyclic join graphs)
+  - a random number of join clauses: foreign key joins, joins on the id
+    columns (equivalence classes of many relations), equalities, expressions,
+    inequalities, OR clauses, clauses referencing three relations (equalities
+    and inequalities), and non-strict clauses
+  - extra join clauses between random relations (cyclic join graphs), also in
+    ON clauses of outer joins, referencing the nullable sides of lower outer
+    joins
   - restrictions on random columns
 
 FULL joins are generated only with --full-joins, because the planner plans
@@ -185,7 +194,8 @@ The CSV file has a row for each query, with the columns:
     shape                       the shape of the join trees
     left_joins, right_joins, full_joins, cross_joins
                                 number of joins of each type
-    lateral                     number of LATERAL subqueries
+    lateral                     number of LATERAL subqueries and functions
+    functions                   number of functions in FROM
     semi_joins, anti_joins      number of (NOT) EXISTS / IN sublinks
     derived                     number of subqueries wrapping joins
     wrappers                    number of subqueries wrapping a table

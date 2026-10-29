@@ -1965,7 +1965,7 @@ def session_settings(args, schema):
     used for join problems of any size (when enabled).  Self-join elimination
     is disabled, so that all the relations of queries with self-joins remain
     in the join problem.  The LinDP++ failures are reported as LOG messages,
-    which are sent to the client too.
+    which are sent to the client too.  lindp.seeds is set only with --seeds.
     """
     limit = max(args.relations, 8)
     stmts = [
@@ -1978,6 +1978,8 @@ def session_settings(args, schema):
         "SET statement_timeout = '%ds'" % args.timeout,
         'SET client_min_messages = log',
     ]
+    if args.seeds is not None:
+        stmts.append('SET lindp.seeds = %d' % args.seeds)
     for name, value in args.set:
         stmts.append("SELECT set_config('%s', '%s', false)"
                      % (name, value.replace("'", "''")))
@@ -2424,6 +2426,10 @@ def parse_args(argv):
     g.add_argument('--timeout', type=int_arg(0), default=60, metavar='SECS',
                    help='statement_timeout for planning a query, 0 disables '
                    'it (default: 60)')
+    g.add_argument('--seeds', type=int_arg(0), metavar='N',
+                   help='set lindp.seeds, the number of linearizations '
+                   'LinDP++ builds plans for, 0 for all (default: left '
+                   'unchanged)')
     g.add_argument('--set', type=setting_arg, action='append', default=[],
                    metavar='NAME=VALUE',
                    help='set a configuration parameter (after the benchmark '

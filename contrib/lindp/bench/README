@@ -58,6 +58,8 @@ Options:
     --timeout SECS
                 statement_timeout for planning a query (default: 60), 0
                 disables the timeout
+    --seeds N   set lindp.seeds, the number of linearizations LinDP++ builds
+                plans for, 0 for all (by default, lindp.seeds is not set)
     --set NAME=VALUE
                 set a configuration parameter (after the benchmark settings,
                 using set_config), may be repeated
@@ -190,11 +192,13 @@ The benchmark sets
     join problem
   - statement_timeout (--timeout)
   - client_min_messages = log, to get the LinDP++ failure messages
+  - lindp.seeds, only with --seeds
 
-The other lindp settings are left at their defaults (e.g. lindp.max_relations,
-above which LinDP++ uses iterative DP), and can be changed using --set.  The
-lindp library is loaded by LOAD, unless it's already loaded (LOAD requires
-superuser privileges, unless the library is preloaded).
+The other lindp settings (and lindp.seeds without --seeds) are left at their
+defaults (e.g. lindp.max_relations, above which LinDP++ uses iterative DP),
+and can be changed using --set.  The lindp library is loaded by LOAD, unless
+it's already loaded (LOAD requires superuser privileges, unless the library
+is preloaded).
 
 Each query is planned by EXPLAIN (FORMAT JSON, SUMMARY ON) twice, with
 lindp.enabled off (the standard join search) and on (LinDP++), in alternating

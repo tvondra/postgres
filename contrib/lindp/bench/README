@@ -24,17 +24,16 @@ options), and do not depend on the Python version.  Query K is the same no
 matter how many queries are generated, so a run with more queries extends a
 run with fewer queries.
 
-The tool requires Python 3.8 or later (only the standard library) and psql,
-and runs on Unix-like systems.  It connects to the database through psql (the
--h, -p, -U and -d options are passed to psql, and the usual PG* environment
-variables work too).  Password prompts are disabled (use ~/.pgpass or
-PGPASSWORD).
+The tool requires Python 3.8 or later and psycopg2 (only --dry-run works
+without psycopg2).  The -h, -p, -U and -d options are passed to libpq (as in
+psql, -d may be a connection string), and the usual PG* environment variables
+work too.  There are no password prompts (use ~/.pgpass or PGPASSWORD).
 
 Options:
 
     -h, --host, -p, --port, -U, --username, -d, --dbname
-                connection options (passed to psql)
-    --psql PATH psql executable (default: psql in PATH)
+                connection options (passed to libpq, -d may be a connection
+                string)
     -o, --output FILE
                 CSV file for the results, "-" for stdout (default:
                 lindp_bench_SEED_RELATIONS_QUERIES.csv)

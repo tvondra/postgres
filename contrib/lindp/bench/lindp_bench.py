@@ -15,6 +15,7 @@
 #
 
 import argparse
+import collections
 import csv
 import datetime
 import hashlib
@@ -25,10 +26,14 @@ import random
 import re
 import select
 import shlex
-import subprocess
 import sys
-import tempfile
 import time
+
+try:
+    import psycopg2
+    import psycopg2.extensions
+except ImportError:
+    psycopg2 = None                 # only --dry-run works without psycopg2
 
 # Version of the generator, included in the fingerprint of the schema.  Bump
 # it whenever the generated schema or data change, so that schemas created by
@@ -1217,9 +1222,6 @@ def generate_query(schema, seed, nrels, num, full_joins=False):
 # Database session
 # ---------------------------------------------------------------------------
 
-MARKER = '@@lindp_bench@@'
-END_MARKER = '@@lindp_bench_end@@'
-
 # how long to wait for the server to accept connections after a crash
 RECONNECT_TIMEOUT = 300
 
@@ -1229,7 +1231,7 @@ class Fatal(Exception):
 
 
 class ConnectionLost(Exception):
-    """psql exited (the connection was lost, e.g. because of a crash)."""
+    """The connection was lost (e.g. because of a crash)."""
 
     def __init__(self, messages):
         super().__init__('connection lost')
@@ -1241,11 +1243,11 @@ class Hang(Exception):
 
 
 class Result:
-    def __init__(self, sqlstate, lines, error, messages):
+    def __init__(self, sqlstate, rows, error, messages):
         self.sqlstate = sqlstate    # SQLSTATE of the statement
-        self.lines = lines          # output lines
+        self.rows = rows            # result rows
         self.error = error          # error message (if failed)
-        self.messages = messages    # stderr of psql (notices, errors)
+        self.messages = messages    # messages (notices, errors)
 
     @property
     def ok(self):
@@ -1255,10 +1257,6 @@ class Result:
 def one_line(text, limit=1000):
     text = ' '.join(text.split())
     return text if len(text) <= limit else text[:limit] + '...'
-
-
-def strip_psql_prefix(line):
-    return re.sub(r'^psql:[^:]*:\d+:\s*', '', line.strip())
 
 
 def timestamp():
@@ -1312,8 +1310,7 @@ class StatementLog:
     def result(self, status, ms, messages):
         # keep the leading spaces, aligning the error cursor (^)
         lines = ['%s (%.1f ms)' % (status, ms)] + \
-            [re.sub(r'^psql:[^:]*:\d+:\s*', '', m.rstrip())
-             for m in messages.splitlines() if m.strip()]
+            [m.rstrip() for m in messages.splitlines() if m.strip()]
         self.write(self.commented('\n'.join(lines)))
 
     def close(self):
@@ -1326,12 +1323,29 @@ class StatementLog:
                     self.error = 'could not write the log: %s' % e
 
 
+def connection_params(args):
+    """
+    Connection parameters for libpq.  As in psql, -d may be a connection
+    string or URI, and its values override the other options.
+    """
+    params = {'host': args.host, 'port': args.port, 'user': args.username,
+              'dbname': args.dbname,
+              'fallback_application_name': 'lindp_bench'}
+    if args.dbname is not None and ('=' in args.dbname or
+                                    re.match(r'postgres(ql)?://',
+                                             args.dbname)):
+        del params['dbname']
+        params.update(psycopg2.extensions.parse_dsn(args.dbname))
+    return params
+
+
 class Session:
     """
-    A database connection, through a psql process.  Each statement is sent to
-    psql followed by \\echo commands printing the SQLSTATE, the error message
-    and a marker ending the output of the statement.  The stderr of psql
-    (notices and errors) goes to an unlinked temporary file.
+    A database connection (psycopg2).  The statements are executed with a
+    wait callback (the "green" mode of psycopg2), which waits for the server
+    only until the deadline of the statement (to detect hangs), and cancels
+    the statement on Ctrl-C.  The messages from the server (notices and
+    errors) are collected for each statement.
     """
 
     def __init__(self, args, settings):
@@ -1339,142 +1353,101 @@ class Session:
         self.settings = settings    # statements run after connecting
         self.warmup = []            # statements run after the settings
         self.log = None             # StatementLog (--log)
-        self.proc = None
-        self.err = None
-        self.buf = b''
+        self.conn = None
         self.pid = None
         self.min_messages = None
+        self.deadline = None        # deadline of the running statement
+
+    def wait(self, conn):
+        """
+        The wait callback, raising Hang if the server does not respond until
+        the deadline.  On Ctrl-C, cancel the statement (psycopg2 closes the
+        connection when the callback fails).
+        """
+        try:
+            while True:
+                state = conn.poll()
+                if state == psycopg2.extensions.POLL_OK:
+                    return
+                wait = None
+                if self.deadline is not None:
+                    wait = self.deadline - time.monotonic()
+                    if wait <= 0:
+                        raise Hang()
+                if state == psycopg2.extensions.POLL_WRITE:
+                    select.select([], [conn.fileno()], [], wait)
+                else:
+                    select.select([conn.fileno()], [], [], wait)
+        except KeyboardInterrupt:
+            try:
+                conn.cancel()
+            except psycopg2.Error:
+                pass                # e.g. still connecting
+            raise
 
     def start(self):
-        args = self.args
+        """Open the connection, raise ConnectionLost if that fails."""
         self.note('%s connecting' % timestamp())
         self.pid = None
-        cmd = [args.psql, '-X', '-q', '-A', '-t', '-w',
-               '-v', 'ON_ERROR_STOP=0', '-P', 'pager=off']
-        for opt, val in (('-h', args.host), ('-p', args.port),
-                         ('-U', args.username), ('-d', args.dbname)):
-            if val is not None:
-                cmd += [opt, val]
-        env = dict(os.environ)
-        env.setdefault('PGAPPNAME', 'lindp_bench')
-        fd, path = tempfile.mkstemp(prefix='lindp_bench_', suffix='.err')
-        os.close(fd)
+        psycopg2.extensions.set_wait_callback(self.wait)
+        start = time.monotonic()
         try:
-            with open(path, 'ab') as errw:
-                self.err = open(path, 'rb')
-                self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
-                                             stdout=subprocess.PIPE,
-                                             stderr=errw, env=env)
-        except OSError as e:
-            raise Fatal('could not run "%s": %s' % (args.psql, e))
-        finally:
-            os.unlink(path)
-        self.buf = b''
+            self.conn = psycopg2.connect(**connection_params(self.args))
+            self.conn.autocommit = True
+            # not a list, which psycopg2 would trim to the last 50 notices
+            self.conn.notices = collections.deque()
+            self.pid = self.conn.get_backend_pid()
+        except psycopg2.Error as e:
+            self.close()
+            self.log_result('could not connect', start, str(e))
+            raise ConnectionLost(str(e))
 
     def close(self):
-        """Close the session (psql exits after reading EOF)."""
-        if self.proc is not None:
-            for f in (self.proc.stdin, self.proc.stdout):
-                try:
-                    f.close()
-                except OSError:
-                    pass
-            try:
-                self.proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait()
-            self.proc = None
-        if self.err is not None:
-            self.err.close()
-            self.err = None
-
-    def kill(self):
-        if self.proc is not None:
-            self.proc.kill()
-        self.close()
-
-    def lost(self):
-        """psql exited, raise ConnectionLost with its messages."""
-        try:
-            self.proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait()
-        messages = self.err.read().decode('utf-8', 'replace')
-        self.close()
-        raise ConnectionLost(messages)
-
-    def read_output(self, deadline):
-        end = ('\n%s\n' % END_MARKER).encode()
-        fd = self.proc.stdout.fileno()
-        start = 0
-        while True:
-            pos = self.buf.find(end, start)
-            if pos >= 0:
-                text = self.buf[:pos + 1]
-                self.buf = self.buf[pos + len(end):]
-                return text.decode('utf-8', 'replace')
-            start = max(0, len(self.buf) - len(end) + 1)
-            wait = None
-            if deadline is not None:
-                wait = deadline - time.monotonic()
-                if wait <= 0:
-                    raise Hang()
-            ready, _, _ = select.select([fd], [], [], wait)
-            if not ready:
-                continue
-            chunk = os.read(fd, 1 << 16)
-            if not chunk:
-                self.lost()
-            self.buf += chunk
+        if self.conn is not None:
+            self.conn.close()
+            self.conn = None
 
     def execute(self, sql, timeout=None, replay=True):
         """
-        Run a statement, and return its Result.  Raises ConnectionLost if psql
-        exits, and Hang if there's no response within timeout seconds.  The
-        statement is logged (commented out if it should not be replayed).
+        Run a statement, and return its Result.  Raises ConnectionLost if the
+        connection is lost, and Hang if there's no response within timeout
+        seconds.  The statement is logged (commented out if it should not be
+        replayed).
         """
-        if self.proc is None:
+        if self.conn is None:
             raise ConnectionLost('')
-        self.err.read()
-        deadline = time.monotonic() + timeout if timeout else None
-        data = '%s\n;\n\\echo %s :SQLSTATE\n\\echo :LAST_ERROR_MESSAGE\n' \
-            '\\echo %s\n' % (sql, MARKER, END_MARKER)
+        self.conn.notices.clear()
         if self.log is not None:
             self.log.statement(sql, self.pid, replay)
             self.log.check()
         start = time.monotonic()
+        self.deadline = start + timeout if timeout else None
         try:
-            try:
-                self.proc.stdin.write(data.encode())
-                self.proc.stdin.flush()
-            except OSError:
-                self.lost()
-            lines = self.read_output(deadline).split('\n')
-        except ConnectionLost as e:
-            self.log_result('connection lost', start, e.messages)
-            raise
+            cur = self.conn.cursor()
+            cur.execute(sql)
+            rows = cur.fetchall() if cur.description is not None else []
+            sqlstate, error = '00000', ''
+            messages = ''.join(self.conn.notices)
+        except psycopg2.Error as e:
+            # pgerror is the message with the severity, LINE, DETAIL, ...
+            messages = ''.join(self.conn.notices) + (e.pgerror or str(e))
+            if self.conn.closed or e.pgcode is None:
+                self.close()
+                self.log_result('connection lost', start, messages)
+                raise ConnectionLost(messages)
+            rows, sqlstate = [], e.pgcode
+            error = e.diag.message_primary or str(e).strip()
         except Hang:
             self.log_result('no response in %d seconds' % timeout, start, '')
             raise
         except KeyboardInterrupt:
             self.log_result('interrupted', start, '')
             raise
-        messages = self.err.read().decode('utf-8', 'replace')
-        for i in range(len(lines) - 1, -1, -1):
-            if lines[i].startswith(MARKER + ' '):
-                break
-        else:
-            raise Fatal('unexpected output from psql: %s'
-                        % one_line('\n'.join(lines)))
-        sqlstate = lines[i][len(MARKER) + 1:].strip()
-        error = ''
-        if sqlstate != '00000':
-            error = '\n'.join(lines[i + 1:]).strip()
+        finally:
+            self.deadline = None
         self.log_result('ok' if sqlstate == '00000' else 'error %s' % sqlstate,
                         start, messages)
-        return Result(sqlstate, lines[:i], error, messages)
+        return Result(sqlstate, rows, error, messages)
 
     def log_result(self, status, start, messages):
         if self.log is not None:
@@ -1496,9 +1469,8 @@ class Session:
 
     def value(self, expr, tail=''):
         """The value of an expression (None for no rows, NULL is '')."""
-        r = self.check("SELECT 'x' || coalesce((%s)::text, '') %s"
-                       % (expr, tail))
-        return r.lines[0][1:] if r.lines else None
+        r = self.check('SELECT (%s)::text %s' % (expr, tail))
+        return (r.rows[0][0] or '') if r.rows else None
 
     def connect(self, retry=False):
         """
@@ -1508,21 +1480,20 @@ class Session:
         """
         deadline = time.monotonic() + RECONNECT_TIMEOUT
         while True:
-            self.start()
             try:
+                self.start()
                 self.init_session()
                 return
             except ConnectionLost as e:
                 self.close()
                 if not retry or time.monotonic() > deadline:
-                    msgs = [strip_psql_prefix(m)
-                            for m in e.messages.splitlines() if m.strip()]
+                    msgs = [m.strip() for m in e.messages.splitlines()
+                            if m.strip()]
                     raise Fatal('could not connect: %s'
-                                % ('; '.join(msgs) or 'psql exited'))
+                                % ('; '.join(msgs) or 'connection lost'))
                 time.sleep(1)
 
     def init_session(self):
-        self.pid = int(self.value('pg_backend_pid()'))
         check = ("(SELECT vartype FROM pg_settings "
                  "WHERE name = 'lindp.enabled')")
         if self.value(check) != 'bool':
@@ -1555,11 +1526,12 @@ class Session:
 
     def recover(self):
         """
-        Recover from a hang: kill psql, reconnect and terminate the backend
-        (it terminates only once it checks for interrupts).
+        Recover from a hang: close the connection (if still open), reconnect
+        and terminate the backend (it terminates only once it checks for
+        interrupts).
         """
         pid = self.pid
-        self.kill()
+        self.close()
         self.connect(retry=True)
         self.execute('SELECT pg_terminate_backend(%d, 10000)' % pid,
                      replay=False)
@@ -1614,7 +1586,7 @@ def warmup_sql(schema):
 
 def crash_message(messages):
     """Describe a lost connection, preferably by the LinDP++ messages."""
-    lines = [strip_psql_prefix(m) for m in messages.splitlines() if m.strip()]
+    lines = [m.strip() for m in messages.splitlines() if m.strip()]
     lindp = [re.sub(r'^[A-Z]+:\s+', '', m) for m in lines if 'LinDP++' in m]
     if lindp:
         return one_line('; '.join(lindp))
@@ -1650,14 +1622,16 @@ def plan_query(session, query, planner, watchdog):
         res['status'], res['error'] = status, r
         return res
     try:
-        explain = json.loads('\n'.join(r.lines))[0]
+        # the JSON is usually parsed by psycopg2 already
+        plan = r.rows[0][0]
+        explain = (json.loads(plan) if isinstance(plan, str) else plan)[0]
         res['cost'] = float(explain['Plan']['Total Cost'])
         res['rows'] = float(explain['Plan']['Plan Rows'])
         res['ms'] = float(explain['Planning Time'])
     except (ValueError, LookupError, TypeError) as e:
         res['status'] = 'error'
-        res['error'] = one_line('unexpected EXPLAIN output (%s): %s'
-                                % (e, '\n'.join(r.lines)))
+        res['error'] = one_line('unexpected EXPLAIN output (%s): %r'
+                                % (e, r.rows))
     return res
 
 
@@ -1945,12 +1919,10 @@ def run(args, schema, setup, fingerprint, settings):
         except (ConnectionLost, Hang, Fatal) as e:
             failure = 'could not drop schema %s: %s' % (schema.name, e)
 
+    session.close()
     if failure is not None:
-        session.kill()
         log('lindp_bench: %s' % failure)
         session.note('lindp_bench: %s' % failure)
-    else:
-        session.close()
     if session.log is not None:
         session.log.close()
         if failure is None and session.log.error is not None:
@@ -2000,9 +1972,8 @@ def parse_args(argv):
                    'directory')
     g.add_argument('-p', '--port', help='database server port')
     g.add_argument('-U', '--username', help='database user name')
-    g.add_argument('-d', '--dbname', help='database name')
-    g.add_argument('--psql', default='psql', metavar='PATH',
-                   help='psql executable (default: psql in PATH)')
+    g.add_argument('-d', '--dbname', help='database name, or a connection '
+                   'string')
 
     g = p.add_argument_group('options')
     g.add_argument('-o', '--output', metavar='FILE',
@@ -2079,6 +2050,10 @@ def parse_args(argv):
 
 def main(argv=None):
     args = parse_args(argv)
+    if psycopg2 is None and not args.dry_run:
+        log('lindp_bench: the psycopg2 module is required (only --dry-run '
+            'works without it)')
+        return 1
     schema = generate_schema(args.seed, args.relations, args.min_rows,
                              args.max_rows)
     setup = schema_sql(schema)

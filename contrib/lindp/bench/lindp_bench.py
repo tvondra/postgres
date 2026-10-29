@@ -1,0 +1,2102 @@
+#!/usr/bin/env python3
+#
+# lindp_bench.py
+#     Join search benchmark comparing LinDP++ with standard_join_search.
+#
+# Generates a random schema with random data, and random join queries, plans
+# each query with standard_join_search and with LinDP++ (contrib/lindp), and
+# writes the costs of the plans into a CSV file.  The schema, the data and the
+# queries are determined by the seed and the number of relations.  See README
+# for details.
+#
+# Copyright (c) 2026, PostgreSQL Global Development Group
+#
+# contrib/lindp/bench/lindp_bench.py
+#
+
+import argparse
+import csv
+import datetime
+import hashlib
+import json
+import math
+import os
+import random
+import re
+import select
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+
+# Version of the generator, included in the fingerprint of the schema.  Bump
+# it whenever the generated schema or data change, so that schemas created by
+# an older version are not reused.
+GENERATOR_VERSION = 1
+
+# ANALYZE samples 300 rows per unit of the statistics target (30000 rows with
+# the default target), and at most 3M rows (with the maximum target).
+SAMPLE_ROWS_PER_TARGET = 300
+DEFAULT_SAMPLE_ROWS = 30000
+MAX_STATISTICS_TARGET = 10000
+
+CSV_FIELDS = [
+    'seed', 'relations', 'query',
+    'standard_status', 'standard_cost', 'standard_rows',
+    'standard_planning_ms',
+    'lindp_status', 'lindp_cost', 'lindp_rows', 'lindp_planning_ms',
+    'cost_ratio', 'join_problems',
+    'from_items', 'shape', 'left_joins', 'right_joins', 'full_joins',
+    'cross_joins',
+    'lateral', 'semi_joins', 'anti_joins', 'derived', 'wrappers',
+    'self_joins', 'join_clauses', 'filters',
+    'standard_error', 'lindp_error',
+]
+
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+class Random(random.Random):
+    """
+    random.Random with the methods used by the generators implemented using
+    random() only.  Python guarantees the same sequence of random() values for
+    a given seed in all versions, but not for the other methods, and the
+    generated schema and queries should not depend on the Python version.
+    """
+
+    def below(self, n):
+        """A random integer in [0, n)."""
+        return min(int(self.random() * n), n - 1)
+
+    def randrange(self, start, stop=None):
+        if stop is None:
+            start, stop = 0, start
+        return start + self.below(stop - start)
+
+    def randint(self, a, b):
+        return a + self.below(b - a + 1)
+
+    def uniform(self, a, b):
+        return a + (b - a) * self.random()
+
+    def choice(self, seq):
+        return seq[self.below(len(seq))]
+
+    def shuffle(self, x):
+        for i in range(len(x) - 1, 0, -1):
+            j = self.below(i + 1)
+            x[i], x[j] = x[j], x[i]
+
+    def sample(self, population, k):
+        pool = list(population)
+        for i in range(k):
+            j = i + self.below(len(pool) - i)
+            pool[i], pool[j] = pool[j], pool[i]
+        return pool[:k]
+
+
+# ---------------------------------------------------------------------------
+# Schema
+# ---------------------------------------------------------------------------
+
+class Column:
+    """An integer column of a generated table (or of a subquery)."""
+
+    def __init__(self, name, kind, lo, hi, nullable, expr=None, ref=None):
+        self.name = name
+        self.kind = kind            # 'id', 'fk', 'attr', 'extra' or 'const'
+        self.lo = lo                # range of the non-NULL values
+        self.hi = hi
+        self.nullable = nullable    # may contain NULLs
+        self.expr = expr            # expression generating the values
+        self.ref = ref              # table referenced by a foreign key
+
+
+class Table:
+    def __init__(self, num, rows):
+        self.num = num
+        self.name = 't%d' % num
+        self.rows = rows
+        self.pk = True              # is id the primary key?
+        self.pad = 0                # width of the pad column
+        self.dataseed = 0           # setseed() argument for the data
+        self.columns = []           # integer columns (all except pad)
+        self.indexes = []           # tuples of column names
+
+    def fks(self):
+        return [c for c in self.columns if c.kind == 'fk']
+
+
+class Schema:
+    def __init__(self, name, tables):
+        self.name = name
+        self.tables = tables
+
+
+def random_values(rng, lo, hi):
+    """Expression generating random values in [lo, hi], uniform or skewed."""
+    n = hi - lo + 1
+    if rng.random() < 0.5:
+        return '%d + floor(random() * %d)::int' % (lo, n)
+    skew = rng.choice(['1.5', '2', '3', '4'])
+    return '%d + floor(power(random(), %s) * %d)::int' % (lo, skew, n)
+
+
+def attr_values(rng, rows, nd):
+    """
+    Expression generating (about) nd distinct values for a table with the
+    given number of rows (i is the row number), and the maximum value.
+    """
+    x = rng.random()
+    if x < 0.15:
+        # uniform, not correlated with the row order
+        return '(i %% %d)' % nd, min(nd, rows) - 1
+    if x < 0.3:
+        # correlated with the row order
+        block = -(-rows // nd)
+        return '((i - 1) / %d)' % block, (rows - 1) // block
+    return random_values(rng, 0, nd - 1), nd - 1
+
+
+def maybe_nulls(rng, expr):
+    """Make a random fraction of the values NULL (sometimes)."""
+    if rng.random() < 0.3:
+        frac = rng.choice(['0.01', '0.05', '0.1', '0.25', '0.5'])
+        return ('CASE WHEN random() < %s THEN NULL ELSE %s END'
+                % (frac, expr), True)
+    return expr, False
+
+
+def generate_schema(seed, nrels, min_rows, max_rows):
+    """
+    Generate the tables t1 .. tN, with an id column (usually the primary key),
+    foreign keys referencing other tables (t<K>_id), attribute columns a<K>
+    with a random number of distinct values, and a pad column.  The table
+    sizes are distributed log-uniformly between min_rows and max_rows.
+    """
+    rng = Random('lindp-bench/%d/%d/schema' % (seed, nrels))
+    tables = []
+    lo, hi = math.log(min_rows), math.log(max_rows)
+
+    for num in range(1, nrels + 1):
+        rows = int(round(math.exp(rng.uniform(lo, hi))))
+        tables.append(Table(num, min(max(rows, min_rows), max_rows)))
+
+    # referenced tables: a random tree, and a couple random extra references
+    order = list(tables)
+    rng.shuffle(order)
+    refs = {}
+    for k, t in enumerate(order):
+        refs[t.num] = []
+        if k > 0 and rng.random() < 0.85:
+            refs[t.num].append(rng.choice(order[:k]))
+        for _ in range(rng.choice([0, 0, 0, 1, 1, 2])):
+            r = rng.choice(tables)
+            if r in refs[t.num] or (r is t and rng.random() < 0.8):
+                continue
+            refs[t.num].append(r)
+
+    for t in tables:
+        t.pk = rng.random() < 0.8
+        t.pad = rng.choice([0, 10, 20, 50, 100, 200])
+        t.dataseed = rng.randint(0, 2 ** 30)
+
+        if t.pk:
+            t.columns.append(Column('id', 'id', 1, t.rows, False, 'i'))
+        else:
+            t.columns.append(Column('id', 'id', 1, t.rows, False,
+                                    random_values(rng, 1, t.rows)))
+
+        for r in sorted(refs[t.num], key=lambda x: x.num):
+            expr, nullable = maybe_nulls(rng, random_values(rng, 1, r.rows))
+            t.columns.append(Column('t%d_id' % r.num, 'fk', 1, r.rows,
+                                    nullable, expr, r))
+
+        for a in range(1, rng.randint(1, 4) + 1):
+            nd = int(round(math.exp(rng.uniform(0, math.log(t.rows)))))
+            nd = max(1, min(nd, t.rows))
+            expr, maxval = attr_values(rng, t.rows, nd)
+            expr, nullable = maybe_nulls(rng, expr)
+            t.columns.append(Column('a%d' % a, 'attr', 0, maxval, nullable,
+                                    expr))
+
+        for c in t.columns:
+            if c.kind == 'id' and t.pk:
+                continue
+            if rng.random() < {'id': 0.5, 'fk': 0.5, 'attr': 0.3}[c.kind]:
+                t.indexes.append((c.name,))
+        if rng.random() < 0.25:
+            a, b = rng.sample(t.columns, 2)
+            if (a.name, b.name) not in t.indexes:
+                t.indexes.append((a.name, b.name))
+
+    return Schema('lindp_bench_%d_%d' % (seed, nrels), tables)
+
+
+def schema_sql(schema):
+    """
+    SQL statements creating the schema, loading the data, and collecting the
+    statistics.
+
+    The data are deterministic, generated by random() after setseed().  So are
+    the statistics: ANALYZE samples all rows of tables with up to 3M rows,
+    because the pad column (not used by the queries) gets a statistics target
+    high enough for that.  (With a random sample the statistics would differ
+    between runs.)  The statistics targets of the other columns are not
+    affected.  VACUUM sets the visibility map, so that relallvisible is
+    deterministic too.
+    """
+    stmts = ['CREATE SCHEMA %s' % schema.name,
+             'SET search_path = %s' % schema.name]
+
+    for t in schema.tables:
+        cols = ['%s integer%s' % (c.name, '' if c.nullable else ' NOT NULL')
+                for c in t.columns]
+        cols.append('pad text NOT NULL')
+        stmts.append('CREATE TABLE %s (%s) WITH (autovacuum_enabled = off)'
+                     % (t.name, ', '.join(cols)))
+        if t.rows > DEFAULT_SAMPLE_ROWS:
+            target = -(-t.rows // SAMPLE_ROWS_PER_TARGET)
+            stmts.append('ALTER TABLE %s ALTER COLUMN pad SET STATISTICS %d'
+                         % (t.name, min(target, MAX_STATISTICS_TARGET)))
+
+    for t in schema.tables:
+        stmts.append('SELECT setseed(%.9f)' % (t.dataseed / 2.0 ** 30))
+        stmts.append('INSERT INTO %s (%s, pad)\nSELECT %s, repeat(\'x\', %d)\n'
+                     'FROM generate_series(1, %d) AS s(i)'
+                     % (t.name, ', '.join(c.name for c in t.columns),
+                        ',\n       '.join(c.expr for c in t.columns),
+                        t.pad, t.rows))
+
+    for t in schema.tables:
+        if t.pk:
+            stmts.append('ALTER TABLE %s ADD PRIMARY KEY (id)' % t.name)
+        for idx in t.indexes:
+            stmts.append('CREATE INDEX ON %s (%s)' % (t.name, ', '.join(idx)))
+
+    for t in schema.tables:
+        for c in t.fks():
+            if c.ref.pk:
+                stmts.append('ALTER TABLE %s ADD FOREIGN KEY (%s) '
+                             'REFERENCES %s (id)'
+                             % (t.name, c.name, c.ref.name))
+
+    for t in schema.tables:
+        stmts.append('VACUUM (ANALYZE) %s' % t.name)
+
+    return stmts
+
+
+def schema_fingerprint(stmts):
+    h = hashlib.sha256()
+    h.update(('lindp_bench %d\n' % GENERATOR_VERSION).encode())
+    for s in stmts:
+        h.update(s.encode())
+        h.update(b'\n')
+    return 'lindp_bench %s' % h.hexdigest()[:32]
+
+
+# ---------------------------------------------------------------------------
+# Queries
+# ---------------------------------------------------------------------------
+
+class Rel:
+    """A relation (range table entry) of a generated query."""
+
+    def __init__(self, table):
+        self.table = table
+        self.alias = None
+        self.pos = 0
+        self.kind = 'plain'         # plain, wrapper, lateral or semi
+        self.flavor = None          # kind of the lateral subquery
+        self.leaf = None            # Leaf of the join tree (not for semi)
+        self.block = None           # SemiBlock (semi)
+        self.quals = []             # quals of the wrapper / lateral subquery
+        self.visible = []           # relations visible to a lateral subquery
+        self.extra = None           # extra column of a wrapper
+        self.extra_expr = None
+
+    def cols(self):
+        if self.extra is not None:
+            return self.table.columns + [self.extra]
+        return self.table.columns
+
+
+class Node:
+    parent = None
+
+
+class Leaf(Node):
+    def __init__(self, rel):
+        self.rel = rel
+        rel.leaf = self
+
+
+class Join(Node):
+    def __init__(self, kind, left, right):
+        self.kind = kind            # inner, left, right, full or cross
+        self.left = left
+        self.right = right
+        self.quals = []
+        left.parent = self
+        right.parent = self
+
+
+class Derived(Node):
+    """A subquery in FROM (pulled up by the planner) wrapping a join tree."""
+
+    def __init__(self, alias, child):
+        self.alias = alias
+        self.child = child
+        self.quals = []
+        self.exposed = []           # (rel, column name) exposed by it
+        child.parent = self
+
+
+class SemiBlock:
+    """An EXISTS, NOT EXISTS or IN sublink (pulled up as semi/anti join)."""
+
+    def __init__(self, kind, rels):
+        self.kind = kind            # exists, not exists or in
+        self.rels = rels
+        self.join_qual = None       # join clause between two relations
+        self.quals = []             # WHERE clause (correlation and filters)
+        self.in_expr = None         # outer expression of IN
+        self.in_col = None          # column of the first relation for IN
+
+
+JOIN_KEYWORDS = {'inner': 'JOIN', 'left': 'LEFT JOIN', 'right': 'RIGHT JOIN',
+                 'full': 'FULL JOIN', 'cross': 'CROSS JOIN'}
+
+
+class Query:
+    def __init__(self, num, sql, nrels, features):
+        self.num = num
+        self.sql = sql
+        self.nrels = nrels
+        self.features = features
+
+
+class QueryGenerator:
+    """
+    Generates a random join query of a given number of relations.
+
+    The relations are split between the FROM clause and sublinks in WHERE or
+    in ON clauses (EXISTS, NOT EXISTS, IN), which the planner turns into semi
+    and anti joins.  The FROM clause has one or more items, each a random join
+    tree (left-deep, right-deep, bushy) of inner, left, right and cross joins.
+    Leaves of the trees are tables, simple subqueries (pulled up by the
+    planner), and LATERAL subqueries (pulled up or not).  Subtrees may be
+    wrapped in subqueries (pulled up by the planner).  Each join gets a clause
+    connecting its two sides (preferably a foreign key join), and extra join
+    clauses may be added anywhere, making the query graph cyclic.
+
+    All the subqueries and sublinks are pulled up by the planner, and so with
+    the collapse limits set high enough, the query is a single join problem
+    of all its relations.  Lateral subqueries with OFFSET 0, LIMIT or
+    aggregates are planned separately, but contain only a single table, and
+    count as one relation of the join problem.
+
+    FULL joins are generated only with full_joins, because the planner plans
+    the two sides of each FULL join as separate join problems, and the FULL
+    join itself as a join problem of two relations, which is a single
+    relation of the join problem above it.  The planner requires merge- or
+    hash-joinable conditions for FULL joins, so the first clause connecting
+    the sides of a FULL join is a hash-joinable equality.  Strict clauses
+    referencing a side of a FULL join from above (in WHERE, or in the ON
+    clause of an inner join) would reduce it to a left or inner join, so
+    such clauses usually reference merged columns, coalesce(a.x, b.y), like
+    the columns merged by FULL JOIN ... USING.  The other features are
+    generated as without full_joins, except that sublinks are not put into
+    the ON clauses of FULL joins (they would not be pulled up), and LATERAL
+    subqueries do not reference the left side of a FULL join (that's not
+    allowed).
+    """
+
+    def __init__(self, schema, seed, nrels, num, full_joins=False):
+        self.schema = schema
+        self.nrels = nrels
+        self.num = num
+        self.full_joins = full_joins
+        self.rng = Random('lindp-bench/%d/%d/query/%d' % (seed, nrels, num))
+        self.items = []             # roots of the FROM items
+        self.joins = []
+        self.derived = []
+        self.where = []             # quals (str) and SemiBlocks
+        self.blocks = []
+        self.nclauses = 0
+        self.nfilters = 0
+        # Is there an equality with a constant already?  Two of them might
+        # get into the same equivalence class, making the query constant-false.
+        self.eq_const = False
+
+    # -- profile ------------------------------------------------------------
+
+    def choose_profile(self):
+        """Probabilities of the features of this query."""
+        rng = self.rng
+        p = {
+            'shape': rng.choice(['left-deep', 'right-deep', 'bushy',
+                                 'random']),
+            'pairing': rng.choice(['random', 'star', 'chain']),
+            'walk': rng.random() < 0.6,
+            'fk': rng.choice([0.5, 0.8, 0.95]),
+            'dup': rng.choice([0.0, 0.05, 0.15]),
+            'extra': rng.choice([0.0, 0.1, 0.3, 0.6]),
+            'multi': rng.choice([0.0, 0.1, 0.3]),
+            'odd': rng.choice([0.0, 0.1, 0.25]),
+            'filter': rng.choice([0.1, 0.3, 0.6]),
+            'nullable_ok': rng.choice([0.0, 0.05, 0.2]),
+            'order_by': rng.random() < 0.1,
+        }
+        if rng.random() < 0.25:
+            # plain inner joins
+            p.update(outer=0.0, right=0.0, cross=0.0, lateral=0.0, semi=0.0,
+                     wrapper=0.0, derived=0.0, items=0.0, full=0.0)
+        else:
+            p.update(outer=rng.choice([0.0, 0.1, 0.3, 0.5]),
+                     right=rng.choice([0.0, 0.3, 0.5]),
+                     cross=rng.choice([0.0, 0.0, 0.05, 0.15]),
+                     lateral=rng.choice([0.0, 0.1, 0.3]),
+                     semi=rng.choice([0.0, 0.1, 0.2]),
+                     wrapper=rng.choice([0.0, 0.1, 0.3]),
+                     derived=rng.choice([0.0, 0.1, 0.3]),
+                     items=rng.choice([0.0, 0.2, 0.5]))
+            # without full_joins, don't draw, so that the queries are the same
+            p['full'] = (rng.choice([0.05, 0.1, 0.2, 0.4])
+                         if self.full_joins else 0.0)
+        return p
+
+    # -- join tree helpers --------------------------------------------------
+
+    @staticmethod
+    def rels_of(node):
+        if isinstance(node, Leaf):
+            return [node.rel]
+        if isinstance(node, Derived):
+            return QueryGenerator.rels_of(node.child)
+        return QueryGenerator.rels_of(node.left) + \
+            QueryGenerator.rels_of(node.right)
+
+    @staticmethod
+    def chain(node):
+        """Derived tables containing the node (outermost first)."""
+        result = []
+        node = node.parent
+        while node is not None:
+            if isinstance(node, Derived):
+                result.append(node)
+            node = node.parent
+        result.reverse()
+        return result
+
+    @staticmethod
+    def nullable_within(rel, root):
+        """
+        Is the relation on the nullable side of an outer join within the
+        subtree (or anywhere, if root is None)?
+        """
+        node = rel.leaf
+        while node is not root and node.parent is not None:
+            parent = node.parent
+            if isinstance(parent, Join):
+                if parent.kind == 'full':
+                    return True
+                if parent.kind == 'left' and node is parent.right:
+                    return True
+                if parent.kind == 'right' and node is parent.left:
+                    return True
+            node = parent
+        return False
+
+    @staticmethod
+    def lca(a, b):
+        ancestors = set()
+        node = a
+        while node is not None:
+            ancestors.add(node)
+            node = node.parent
+        node = b
+        while node is not None:
+            if node in ancestors:
+                return node
+            node = node.parent
+        return None
+
+    def item_of(self, node):
+        while node.parent is not None:
+            node = node.parent
+        return self.items.index(node)
+
+    def visible_rels(self, leaf):
+        """
+        Relations a LATERAL subquery in the leaf may reference: the left sides
+        of inner and left joins the leaf is on the right side of, and the
+        preceding FROM items (unless within a subquery).
+        """
+        visible = []
+        node = leaf
+        while node.parent is not None:
+            parent = node.parent
+            if isinstance(parent, Derived):
+                return visible
+            if node is parent.right and parent.kind not in ('right', 'full'):
+                visible.extend(self.rels_of(parent.left))
+            node = parent
+        for item in self.items[:self.items.index(node)]:
+            visible.extend(self.rels_of(item))
+        return visible
+
+    def ref(self, rel, col, scope):
+        """
+        Reference to a column of a relation, from a place within the given
+        derived tables (outermost first).  Relations in derived tables not
+        containing the place are referenced through the derived tables,
+        which expose the column as <alias>_<column>.
+        """
+        if rel.kind == 'semi':
+            return '%s.%s' % (rel.alias, col)
+        chain = self.chain(rel.leaf)
+        k = len(scope)
+        assert chain[:k] == scope
+        if len(chain) == k:
+            return '%s.%s' % (rel.alias, col)
+        for d in chain[k:]:
+            if (rel, col) not in d.exposed:
+                d.exposed.append((rel, col))
+        return '%s.%s_%s' % (chain[k].alias, rel.alias, col)
+
+    def refs(self, scope):
+        return lambda rel, col: self.ref(rel, col, scope)
+
+    def prefer_nonnullable(self, rels, root):
+        """
+        Relations to reference in a strict clause.  Clauses referencing the
+        nullable side of an outer join from above would turn the outer join
+        into an inner join, so that's done only occasionally.
+        """
+        ok = [r for r in rels if not self.nullable_within(r, root)]
+        if ok and self.rng.random() >= self.p['nullable_ok']:
+            return ok
+        return rels
+
+    def full_partner(self, rel, root):
+        """
+        A random relation on the other side of the lowest FULL join with the
+        relation on one side, within the subtree (or anywhere, if root is
+        None).  None if there's no such FULL join.
+        """
+        node = rel.leaf
+        while node is not root and node.parent is not None:
+            parent = node.parent
+            if isinstance(parent, Join) and parent.kind == 'full':
+                other = parent.left if node is parent.right else parent.right
+                return self.rng.choice(self.rels_of(other))
+            node = parent
+        return None
+
+    def merged_refs(self, ref, places):
+        """
+        References for a strict clause referencing relations within subtrees,
+        given as (relation, subtree root) pairs.  The references to relations
+        on either side of a FULL join within the subtree are merged columns,
+        coalesce(a.x, b.y) with b on the other side of the FULL join (like the
+        columns merged by FULL JOIN ... USING), so that the clause does not
+        reduce the FULL join to a left or inner join (except occasionally).
+        """
+        if not self.full_joins:
+            return ref
+        partners = {}
+        for rel, root in places:
+            if rel is None:
+                continue
+            other = self.full_partner(rel, root)
+            if other is not None and \
+                    self.rng.random() >= self.p['nullable_ok']:
+                partners[rel] = other
+        if not partners:
+            return ref
+
+        def merged(rel, col):
+            other = partners.get(rel)
+            if other is None:
+                return ref(rel, col)
+            names = [c.name for c in other.cols()]
+            ocol = col if col in names else self.rng.choice(names)
+            return 'coalesce(%s, %s)' % (ref(rel, col), ref(other, ocol))
+        return merged
+
+    @staticmethod
+    def fk_linked(a, b):
+        return any(c.ref is b.table for c in a.table.fks()) or \
+            any(c.ref is a.table for c in b.table.fks())
+
+    # -- clauses ------------------------------------------------------------
+
+    def join_clause(self, a, b, ref, third=None, equi=False):
+        """
+        A join clause between relations a and b (a foreign key join, an
+        equality or something else), optionally referencing a third relation
+        (on the side of a).  ref(rel, column) produces the references.  With
+        equi, the clause is a hash-joinable equality of expressions of a and
+        b (not of constant columns, which the planner would substitute).
+        """
+        rng = self.rng
+        self.nclauses += 1
+
+        fks = [(c, False) for c in a.table.fks() if c.ref is b.table] + \
+            [(c, True) for c in b.table.fks() if c.ref is a.table]
+        if fks and rng.random() < self.p['fk']:
+            c, reverse = rng.choice(fks)
+            if reverse:
+                return '%s = %s' % (ref(b, c.name), ref(a, 'id'))
+            return '%s = %s' % (ref(a, c.name), ref(b, 'id'))
+
+        acols, bcols = a.cols(), b.cols()
+        if equi:
+            acols = [c for c in acols if c.kind != 'const']
+            bcols = [c for c in bcols if c.kind != 'const']
+        x = ref(a, rng.choice(acols).name)
+        y = ref(b, rng.choice(bcols).name)
+        if rng.random() >= self.p['odd']:
+            return '%s = %s' % (x, y)
+
+        kind = rng.choice([0, 3, 4]) if equi else rng.randrange(6)
+        if kind == 0:
+            if rng.random() < 0.5:
+                return '%s = %s + %d' % (x, y, rng.randint(1, 10))
+            m = rng.randint(2, 20)
+            return '%s %% %d = %s %% %d' % (x, m, y, m)
+        if kind == 1:
+            if rng.random() < 0.5:
+                return '%s %s %s' % (x, rng.choice(['<', '<=', '>', '<>']), y)
+            k = rng.randint(1, 100)
+            return '%s BETWEEN %s - %d AND %s + %d' % (x, y, k, y, k)
+        if kind == 2:
+            x2 = ref(a, rng.choice(a.cols()).name)
+            y2 = ref(b, rng.choice(b.cols()).name)
+            return '(%s = %s OR %s = %s)' % (x, y, x2, y2)
+        if kind == 3 and third is not None:
+            z = ref(third, rng.choice(third.cols()).name)
+            return '%s + %s = %s' % (x, z, y)
+        if kind == 4:
+            return 'coalesce(%s, %d) = %s' % (x, rng.randint(0, 10), y)
+        if kind == 5:
+            return '%s IS NOT DISTINCT FROM %s' % (x, y)
+        return '%s = %s' % (x, y)
+
+    def filter_clause(self, col, x):
+        """
+        A restriction on the column (referenced as x).  There's at most one
+        equality with a constant in a query (IN lists with a single value are
+        equalities too).
+        """
+        rng = self.rng
+        self.nfilters += 1
+
+        def val():
+            return rng.randint(col.lo, col.hi)
+
+        if col.nullable and rng.random() < 0.15:
+            return '%s IS %sNULL' % (x, rng.choice(['', 'NOT ']))
+        t = rng.random()
+        if t < 0.3 and not self.eq_const:
+            self.eq_const = True
+            return '%s = %d' % (x, val())
+        if t < 0.3:
+            t = 0.7
+        if t < 0.55:
+            return '%s %s %d' % (x, rng.choice(['<', '<=', '>', '>=']), val())
+        if t < 0.7:
+            lo, hi = sorted((val(), val()))
+            return '%s BETWEEN %d AND %d' % (x, lo, hi)
+        if t < 0.8:
+            vals = sorted(set(val() for _ in range(rng.randint(2, 5))))
+            if len(vals) < 2:
+                vals.append(vals[0] + 1)
+            return '%s IN (%s)' % (x, ', '.join(str(v) for v in vals))
+        if t < 0.9:
+            m = rng.randint(2, 10)
+            return '%s %% %d = %d' % (x, m, rng.randint(0, m - 1))
+        return '%s <> %d' % (x, val())
+
+    # -- generation ---------------------------------------------------------
+
+    def choose_rels(self):
+        """The relations: all tables in random order, some repeated."""
+        rng = self.rng
+        tables = list(self.schema.tables)
+        rng.shuffle(tables)
+        tables = tables[:self.nrels]
+        for i in range(len(tables)):
+            if rng.random() < self.p['dup']:
+                tables[i] = rng.choice(self.schema.tables)
+        rels = [Rel(t) for t in tables]
+
+        # order the relations by a random walk on the foreign keys
+        if self.p['walk']:
+            walk = [rels.pop(0)]
+            while rels:
+                linked = [r for r in rels
+                          if any(self.fk_linked(r, w) for w in walk)]
+                r = rng.choice(linked) if linked else rels[0]
+                rels.remove(r)
+                walk.append(r)
+            rels = walk
+        return rels
+
+    def build_tree(self, rels):
+        rng = self.rng
+        if len(rels) == 1:
+            return Leaf(rels[0])
+
+        shape = self.p['shape']
+        if rng.random() < 0.2:
+            shape = 'random'
+        if shape == 'left-deep':
+            split = len(rels) - 1
+        elif shape == 'right-deep':
+            split = 1
+        elif shape == 'bushy':
+            split = (len(rels) + rng.randint(0, 1)) // 2
+        else:
+            split = rng.randint(1, len(rels) - 1)
+
+        left = self.build_tree(rels[:split])
+        right = self.build_tree(rels[split:])
+
+        if rng.random() < self.p['cross']:
+            kind = 'cross'
+        elif self.p['full'] and rng.random() < self.p['full']:
+            kind = 'full'
+        elif rng.random() < self.p['outer']:
+            kind = 'right' if rng.random() < self.p['right'] else 'left'
+        else:
+            kind = 'inner'
+        join = Join(kind, left, right)
+        self.joins.append(join)
+        return join
+
+    def wrap_derived(self):
+        """Wrap random join subtrees in subqueries."""
+        for join in self.preorder_joins():
+            if self.rng.random() >= self.p['derived']:
+                continue
+            parent = join.parent
+            d = Derived('d%d' % (len(self.derived) + 1), join)
+            d.parent = parent
+            if parent is None:
+                self.items[self.items.index(join)] = d
+            elif isinstance(parent, Derived):
+                parent.child = d
+            elif parent.left is join:
+                parent.left = d
+            else:
+                parent.right = d
+            self.derived.append(d)
+
+    def preorder_joins(self):
+        result = []
+
+        def walk(node):
+            if isinstance(node, Join):
+                result.append(node)
+                walk(node.left)
+                walk(node.right)
+            elif isinstance(node, Derived):
+                walk(node.child)
+
+        for item in self.items:
+            walk(item)
+        return result
+
+    def choose_leaf_kinds(self):
+        rng = self.rng
+        for rel in self.from_rels:
+            rel.visible = self.visible_rels(rel.leaf)
+            if rel.visible and rng.random() < self.p['lateral']:
+                rel.kind = 'lateral'
+                rel.flavor = rng.choice(['plain', 'offset', 'offset', 'limit',
+                                         'agg'])
+            elif rng.random() < self.p['wrapper']:
+                rel.kind = 'wrapper'
+                attrs = [c for c in rel.table.columns if c.kind == 'attr']
+                c = rng.choice(attrs)
+                t = rng.random()
+                if t < 0.6:
+                    k = rng.randint(c.lo, c.hi)
+                    rel.extra_expr = 'coalesce(%s.%s, %d)' % (rel.alias,
+                                                              c.name, k)
+                    rel.extra = Column('v', 'extra', c.lo, c.hi, False)
+                elif t < 0.8:
+                    k = rng.randint(1, 10)
+                    rel.extra_expr = '%s.%s + %d' % (rel.alias, c.name, k)
+                    rel.extra = Column('v', 'extra', c.lo + k, c.hi + k,
+                                       c.nullable)
+                elif not self.eq_const:
+                    # equalities with v are equalities with a constant
+                    self.eq_const = True
+                    k = rng.randint(0, 10)
+                    rel.extra_expr = '%d' % k
+                    rel.extra = Column('v', 'const', k, k, False)
+                else:
+                    rel.extra_expr = '%s.%s' % (rel.alias, c.name)
+                    rel.extra = Column('v', 'extra', c.lo, c.hi, c.nullable)
+
+    def connect_joins(self):
+        """
+        A clause connecting the two sides of each (non-cross) join, a
+        hash-joinable one first for FULL joins.
+        """
+        rng = self.rng
+        for join in self.joins:
+            if join.kind == 'cross':
+                continue
+            nclauses = 1
+            while rng.random() < self.p['multi'] and nclauses < 4:
+                nclauses += 1
+            for i in range(nclauses):
+                clause = self.connecting_clause(
+                    join, equi=(join.kind == 'full' and i == 0))
+                if clause not in join.quals:
+                    join.quals.append(clause)
+
+    def connecting_clause(self, join, equi=False):
+        rng = self.rng
+        left = self.rels_of(join.left)
+        right = self.rels_of(join.right)
+        lc = self.prefer_nonnullable(left, join.left)
+        rc = self.prefer_nonnullable(right, join.right)
+
+        pairing = self.p['pairing']
+        if pairing == 'star':
+            lc = [min(lc, key=lambda r: r.pos)]
+        elif pairing == 'chain':
+            lc = [max(lc, key=lambda r: r.pos)]
+            rc = [min(rc, key=lambda r: r.pos)]
+
+        pairs = [(a, b) for a in lc for b in rc if self.fk_linked(a, b)]
+        if pairs and rng.random() < self.p['fk']:
+            a, b = rng.choice(pairs)
+        else:
+            a, b = rng.choice(lc), rng.choice(rc)
+
+        others = [r for r in left if r is not a]
+        if others:
+            others = self.prefer_nonnullable(others, join.left)
+        third = rng.choice(others) if others else None
+
+        # strict references to the nullable side of the join (to both sides
+        # of an inner join) would reduce the FULL joins within it
+        places = []
+        if join.kind in ('inner', 'right'):
+            places += [(a, join.left), (third, join.left)]
+        if join.kind in ('inner', 'left'):
+            places.append((b, join.right))
+        ref = self.merged_refs(self.refs(self.chain(join)), places)
+        return self.join_clause(a, b, ref, third, equi)
+
+    def connect_items(self):
+        """Join clauses (in WHERE) connecting the FROM items."""
+        rng = self.rng
+        for i in range(1, len(self.items)):
+            if rng.random() < self.p['cross']:
+                continue
+            left = []
+            for item in self.items[:i]:
+                left.extend(self.rels_of(item))
+            a = rng.choice(self.prefer_nonnullable(left, None))
+            b = rng.choice(self.prefer_nonnullable(self.rels_of(self.items[i]),
+                                                   None))
+            ref = self.merged_refs(self.refs([]), [(a, None), (b, None)])
+            self.where.append(self.join_clause(a, b, ref))
+
+    def add_extra_clauses(self):
+        """Join clauses between random pairs of relations (cycles)."""
+        rng = self.rng
+        if len(self.from_rels) < 2:
+            return
+        for _ in range(sum(1 for _ in self.from_rels
+                           if rng.random() < self.p['extra'])):
+            a, b = rng.sample(self.from_rels, 2)
+            join = self.lca(a.leaf, b.leaf)
+            if join is None:
+                if self.nullable_within(a, None) or \
+                        self.nullable_within(b, None):
+                    if rng.random() >= self.p['nullable_ok']:
+                        continue
+                self.where.append(self.join_clause(a, b, self.refs([])))
+                continue
+            if join.kind == 'cross':
+                continue
+            if a not in self.rels_of(join.left):
+                a, b = b, a
+            if self.nullable_within(a, join.left) or \
+                    self.nullable_within(b, join.right):
+                if rng.random() >= self.p['nullable_ok']:
+                    continue
+            join.quals.append(self.join_clause(a, b,
+                                               self.refs(self.chain(join))))
+
+    def add_lateral_clauses(self):
+        """Correlation of the lateral subqueries."""
+        rng = self.rng
+        for rel in self.from_rels:
+            if rel.kind != 'lateral':
+                continue
+            scope = self.chain(rel.leaf)
+            for i in range(1 if rng.random() < 0.7 else 2):
+                other = rng.choice(rel.visible)
+
+                def ref(r, col, rel=rel, scope=scope):
+                    if r is rel:
+                        return '%s.%s' % (rel.alias, col)
+                    return self.ref(r, col, scope)
+
+                rel.quals.append(self.join_clause(rel, other, ref))
+
+    def add_semi_blocks(self):
+        """Sublinks pulled up as semi and anti joins."""
+        rng = self.rng
+        rels = list(self.semi_rels)
+        while rels:
+            size = 2 if len(rels) >= 2 and rng.random() < 0.4 else 1
+            block = SemiBlock(rng.choice(['exists', 'exists', 'not exists',
+                                          'in']), rels[:size])
+            rels = rels[size:]
+            for r in block.rels:
+                r.block = block
+            self.blocks.append(block)
+
+            # where to put the sublink, and which relations it can reference
+            # (sublinks in ON clauses of FULL joins are not pulled up)
+            joins = [j for j in self.joins if j.kind not in ('cross', 'full')]
+            t = rng.random()
+            if joins and t < 0.25:
+                join = rng.choice(joins)
+                if join.kind == 'inner':
+                    avail, root = self.rels_of(join), join
+                elif join.kind == 'left':
+                    avail, root = self.rels_of(join.right), join.right
+                else:
+                    avail, root = self.rels_of(join.left), join.left
+                host, scope = join.quals, self.chain(join)
+            elif self.derived and t < 0.35:
+                d = rng.choice(self.derived)
+                avail, root = self.rels_of(d.child), d.child
+                host, scope = d.quals, self.chain(d) + [d]
+            else:
+                avail, root = self.from_rels, None
+                host, scope = self.where, []
+            host.append(block)
+            avail = self.prefer_nonnullable(avail, root)
+            ref = self.refs(scope)
+
+            if len(block.rels) == 2:
+                block.join_qual = self.join_clause(block.rels[0],
+                                                   block.rels[1], ref)
+
+            if block.kind == 'in':
+                inner = block.rels[0]
+                outer = rng.choice(avail)
+                oref = self.merged_refs(ref, [(outer, root)])
+                self.nclauses += 1
+                fks = [c for c in outer.table.fks() if c.ref is inner.table]
+                ifks = [c for c in inner.table.fks() if c.ref is outer.table]
+                if fks and rng.random() < self.p['fk']:
+                    block.in_expr = oref(outer, rng.choice(fks).name)
+                    block.in_col = 'id'
+                elif ifks and rng.random() < self.p['fk']:
+                    block.in_expr = oref(outer, 'id')
+                    block.in_col = rng.choice(ifks).name
+                else:
+                    block.in_expr = oref(outer,
+                                         rng.choice(outer.cols()).name)
+                    block.in_col = rng.choice(inner.cols()).name
+            else:
+                for i in range(1 if rng.random() < 0.7 else 2):
+                    inner = rng.choice(block.rels)
+                    outer = rng.choice(avail)
+                    oref = self.merged_refs(ref, [(outer, root)])
+                    block.quals.append(self.join_clause(inner, outer, oref))
+
+    def add_filters(self):
+        """
+        Restrictions on random relations.  For relations on the nullable side
+        of an outer join, the restriction goes to the ON clause of the outer
+        join (so that the outer join is not reduced), otherwise into the
+        WHERE clause (of the query or of the derived table).
+        """
+        rng = self.rng
+        for rel in self.from_rels + self.semi_rels:
+            if rng.random() >= self.p['filter']:
+                continue
+            for _ in range(1 if rng.random() < 0.8 else 2):
+                if rel.kind == 'semi':
+                    col = rng.choice(rel.cols())
+                    x = '%s.%s' % (rel.alias, col.name)
+                    rel.block.quals.append(self.filter_clause(col, x))
+                elif rel.kind in ('wrapper', 'lateral') and rng.random() < 0.7:
+                    col = rng.choice(rel.table.columns)
+                    x = '%s.%s' % (rel.alias, col.name)
+                    rel.quals.append(self.filter_clause(col, x))
+                else:
+                    col = rng.choice([c for c in rel.cols() if c.lo < c.hi] or
+                                     rel.table.columns)
+                    host, scope = self.filter_place(rel)
+                    host.append(self.filter_clause(col, self.ref(rel, col.name,
+                                                                 scope)))
+
+    def filter_place(self, rel):
+        if self.rng.random() < self.p['nullable_ok']:
+            return self.where, []
+        node = rel.leaf
+        while node.parent is not None:
+            parent = node.parent
+            if isinstance(parent, Derived):
+                return parent.quals, self.chain(parent) + [parent]
+            if parent.kind == 'full' or \
+                    (parent.kind == 'left' and node is parent.right) or \
+                    (parent.kind == 'right' and node is parent.left):
+                return parent.quals, self.chain(parent)
+            node = parent
+        return self.where, []
+
+    def generate(self):
+        rng = self.rng
+        self.p = p = self.choose_profile()
+        rels = self.choose_rels()
+
+        # relations in sublinks (keep at least one relation in FROM)
+        self.semi_rels = []
+        self.from_rels = []
+        for i, rel in enumerate(rels):
+            if i > 0 and rng.random() < p['semi']:
+                rel.kind = 'semi'
+                self.semi_rels.append(rel)
+            else:
+                self.from_rels.append(rel)
+        for i, rel in enumerate(self.from_rels + self.semi_rels):
+            rel.alias = 'r%d' % (i + 1)
+            rel.pos = i
+
+        # FROM items
+        nitems = 1
+        if len(self.from_rels) >= 2 and rng.random() < p['items']:
+            nitems = rng.randint(2, min(3, len(self.from_rels)))
+        cuts = sorted(rng.sample(range(1, len(self.from_rels)), nitems - 1))
+        bounds = [0] + cuts + [len(self.from_rels)]
+        for i in range(nitems):
+            self.items.append(self.build_tree(
+                self.from_rels[bounds[i]:bounds[i + 1]]))
+
+        self.wrap_derived()
+        self.choose_leaf_kinds()
+        self.connect_joins()
+        self.connect_items()
+        self.add_extra_clauses()
+        self.add_lateral_clauses()
+        self.add_semi_blocks()
+        self.add_filters()
+
+        # reference a column of each relation, so that joins are not removed
+        targets = []
+        for rel in self.from_rels:
+            targets.append(self.ref(rel, rng.choice(rel.cols()).name, []))
+
+        sql = 'SELECT %s\nFROM %s' % (
+            ', '.join(targets),
+            ',\n     '.join(self.render_tree(item, 0) for item in self.items))
+        if self.where:
+            sql += '\nWHERE %s' % '\n  AND '.join(
+                self.render_qual(q) for q in self.where)
+        if p['order_by']:
+            sql += '\nORDER BY %s' % ', '.join(
+                str(i + 1) for i in range(min(2, len(targets))))
+
+        features = {
+            'from_items': len(self.items),
+            'shape': p['shape'],
+            'left_joins': sum(1 for j in self.joins if j.kind == 'left'),
+            'right_joins': sum(1 for j in self.joins if j.kind == 'right'),
+            'full_joins': sum(1 for j in self.joins if j.kind == 'full'),
+            'cross_joins': sum(1 for j in self.joins if j.kind == 'cross'),
+            'lateral': sum(1 for r in self.from_rels if r.kind == 'lateral'),
+            'semi_joins': sum(1 for b in self.blocks
+                              if b.kind != 'not exists'),
+            'anti_joins': sum(1 for b in self.blocks
+                              if b.kind == 'not exists'),
+            'derived': len(self.derived),
+            'wrappers': sum(1 for r in self.from_rels if r.kind == 'wrapper'),
+            'self_joins': len(rels) - len(set(r.table.num for r in rels)),
+            'join_clauses': self.nclauses,
+            'filters': self.nfilters,
+        }
+        return Query(self.num, sql, len(rels), features)
+
+    # -- rendering ----------------------------------------------------------
+
+    def render_qual(self, qual):
+        if isinstance(qual, str):
+            return qual
+        block = qual
+        first = block.rels[0]
+        from_sql = '%s AS %s' % (first.table.name, first.alias)
+        if len(block.rels) == 2:
+            second = block.rels[1]
+            from_sql += ' JOIN %s AS %s ON %s' % (
+                second.table.name, second.alias, block.join_qual)
+        where = ''
+        if block.quals:
+            where = ' WHERE %s' % ' AND '.join(block.quals)
+        if block.kind == 'in':
+            return '%s IN (SELECT %s.%s FROM %s%s)' % (
+                block.in_expr, first.alias, block.in_col, from_sql, where)
+        return '%s (SELECT 1 FROM %s%s)' % (block.kind.upper(), from_sql,
+                                            where)
+
+    def render_leaf(self, rel):
+        t = rel.table
+        a = rel.alias
+        where = ''
+        if rel.quals:
+            where = ' WHERE %s' % ' AND '.join(rel.quals)
+        if rel.kind == 'wrapper':
+            return '(SELECT %s.*, %s AS v FROM %s AS %s%s) AS %s' % (
+                a, rel.extra_expr, t.name, a, where, a)
+        if rel.kind == 'lateral':
+            if rel.flavor == 'agg':
+                cols = ', '.join('min(%s.%s) AS %s' % (a, c, c) for c in
+                                 [c.name for c in t.columns] + ['pad'])
+            else:
+                cols = '%s.*' % a
+            tail = ''
+            if rel.flavor == 'offset':
+                tail = ' OFFSET 0'
+            elif rel.flavor == 'limit':
+                col = self.rng.choice(t.columns).name
+                tail = ' ORDER BY %s.%s LIMIT %d' % (a, col,
+                                                     self.rng.randint(1, 10))
+            return 'LATERAL (SELECT %s FROM %s AS %s%s%s) AS %s' % (
+                cols, t.name, a, where, tail, a)
+        return '%s AS %s' % (t.name, a)
+
+    def render_tree(self, node, indent):
+        if isinstance(node, Leaf):
+            return self.render_leaf(node.rel)
+        pad = ' ' * (indent + 2)
+        if isinstance(node, Derived):
+            scope = self.chain(node) + [node]
+            cols = ['%s AS %s_%s' % (self.ref(rel, col, scope), rel.alias, col)
+                    for rel, col in node.exposed]
+            sql = '(SELECT %s\n%s  FROM %s' % (
+                ', '.join(cols), pad, self.render_tree(node.child, indent + 4))
+            if node.quals:
+                sql += '\n%s  WHERE %s' % (pad, ('\n%s    AND ' % pad).join(
+                    self.render_qual(q) for q in node.quals))
+            return sql + ') AS %s' % node.alias
+        left = self.render_tree(node.left, indent)
+        right = self.render_tree(node.right, indent + 2)
+        if isinstance(node.right, Join):
+            right = '(%s)' % right
+        sql = '%s\n%s%s %s' % (left, pad, JOIN_KEYWORDS[node.kind], right)
+        if node.kind != 'cross':
+            sql += ' ON %s' % ' AND '.join(self.render_qual(q)
+                                           for q in node.quals)
+        return sql
+
+
+def generate_query(schema, seed, nrels, num, full_joins=False):
+    return QueryGenerator(schema, seed, nrels, num, full_joins).generate()
+
+
+# ---------------------------------------------------------------------------
+# Database session
+# ---------------------------------------------------------------------------
+
+MARKER = '@@lindp_bench@@'
+END_MARKER = '@@lindp_bench_end@@'
+
+# how long to wait for the server to accept connections after a crash
+RECONNECT_TIMEOUT = 300
+
+
+class Fatal(Exception):
+    pass
+
+
+class ConnectionLost(Exception):
+    """psql exited (the connection was lost, e.g. because of a crash)."""
+
+    def __init__(self, messages):
+        super().__init__('connection lost')
+        self.messages = messages
+
+
+class Hang(Exception):
+    """No response within the deadline."""
+
+
+class Result:
+    def __init__(self, sqlstate, lines, error, messages):
+        self.sqlstate = sqlstate    # SQLSTATE of the statement
+        self.lines = lines          # output lines
+        self.error = error          # error message (if failed)
+        self.messages = messages    # stderr of psql (notices, errors)
+
+    @property
+    def ok(self):
+        return self.sqlstate == '00000'
+
+
+def one_line(text, limit=1000):
+    text = ' '.join(text.split())
+    return text if len(text) <= limit else text[:limit] + '...'
+
+
+def strip_psql_prefix(line):
+    return re.sub(r'^psql:[^:]*:\d+:\s*', '', line.strip())
+
+
+def timestamp():
+    return datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+
+
+class StatementLog:
+    """
+    Log of the statements executed by the benchmark (--log), in the order of
+    execution.  The timestamps, backend PIDs, results (with the messages from
+    the server) and progress messages are in comments, so the log is an SQL
+    script that psql can replay.
+    """
+
+    def __init__(self, f):
+        self.f = f
+        self.error = None           # error writing the log
+
+    def write(self, text):
+        if self.error is None:
+            try:
+                self.f.write(text)
+                self.f.flush()
+            except OSError as e:
+                self.error = 'could not write the log: %s' % e
+
+    def check(self):
+        if self.error is not None:
+            raise Fatal(self.error)
+
+    @staticmethod
+    def commented(text):
+        return ''.join('-- %s\n' % line if line else '--\n'
+                       for line in text.rstrip('\n').split('\n'))
+
+    def note(self, text):
+        self.write('\n' + self.commented(text))
+
+    def statement(self, sql, pid, replay=True):
+        """Log a statement, commented out if it should not be replayed."""
+        info = timestamp() if pid is None else '%s pid %d' % (timestamp(),
+                                                              pid)
+        sql = '%s;' % sql.rstrip()
+        if replay:
+            sql += '\n'
+        else:
+            info += ' (not to be replayed)'
+            sql = self.commented(sql)
+        self.write('\n' + self.commented(info) + sql)
+
+    def result(self, status, ms, messages):
+        # keep the leading spaces, aligning the error cursor (^)
+        lines = ['%s (%.1f ms)' % (status, ms)] + \
+            [re.sub(r'^psql:[^:]*:\d+:\s*', '', m.rstrip())
+             for m in messages.splitlines() if m.strip()]
+        self.write(self.commented('\n'.join(lines)))
+
+    def close(self):
+        self.note('finished %s' % timestamp())
+        if self.f is not sys.stdout:
+            try:
+                self.f.close()
+            except OSError as e:
+                if self.error is None:
+                    self.error = 'could not write the log: %s' % e
+
+
+class Session:
+    """
+    A database connection, through a psql process.  Each statement is sent to
+    psql followed by \\echo commands printing the SQLSTATE, the error message
+    and a marker ending the output of the statement.  The stderr of psql
+    (notices and errors) goes to an unlinked temporary file.
+    """
+
+    def __init__(self, args, settings):
+        self.args = args
+        self.settings = settings    # statements run after connecting
+        self.warmup = []            # statements run after the settings
+        self.log = None             # StatementLog (--log)
+        self.proc = None
+        self.err = None
+        self.buf = b''
+        self.pid = None
+        self.min_messages = None
+
+    def start(self):
+        args = self.args
+        self.note('%s connecting' % timestamp())
+        self.pid = None
+        cmd = [args.psql, '-X', '-q', '-A', '-t', '-w',
+               '-v', 'ON_ERROR_STOP=0', '-P', 'pager=off']
+        for opt, val in (('-h', args.host), ('-p', args.port),
+                         ('-U', args.username), ('-d', args.dbname)):
+            if val is not None:
+                cmd += [opt, val]
+        env = dict(os.environ)
+        env.setdefault('PGAPPNAME', 'lindp_bench')
+        fd, path = tempfile.mkstemp(prefix='lindp_bench_', suffix='.err')
+        os.close(fd)
+        try:
+            with open(path, 'ab') as errw:
+                self.err = open(path, 'rb')
+                self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                                             stdout=subprocess.PIPE,
+                                             stderr=errw, env=env)
+        except OSError as e:
+            raise Fatal('could not run "%s": %s' % (args.psql, e))
+        finally:
+            os.unlink(path)
+        self.buf = b''
+
+    def close(self):
+        """Close the session (psql exits after reading EOF)."""
+        if self.proc is not None:
+            for f in (self.proc.stdin, self.proc.stdout):
+                try:
+                    f.close()
+                except OSError:
+                    pass
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+            self.proc = None
+        if self.err is not None:
+            self.err.close()
+            self.err = None
+
+    def kill(self):
+        if self.proc is not None:
+            self.proc.kill()
+        self.close()
+
+    def lost(self):
+        """psql exited, raise ConnectionLost with its messages."""
+        try:
+            self.proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+        messages = self.err.read().decode('utf-8', 'replace')
+        self.close()
+        raise ConnectionLost(messages)
+
+    def read_output(self, deadline):
+        end = ('\n%s\n' % END_MARKER).encode()
+        fd = self.proc.stdout.fileno()
+        start = 0
+        while True:
+            pos = self.buf.find(end, start)
+            if pos >= 0:
+                text = self.buf[:pos + 1]
+                self.buf = self.buf[pos + len(end):]
+                return text.decode('utf-8', 'replace')
+            start = max(0, len(self.buf) - len(end) + 1)
+            wait = None
+            if deadline is not None:
+                wait = deadline - time.monotonic()
+                if wait <= 0:
+                    raise Hang()
+            ready, _, _ = select.select([fd], [], [], wait)
+            if not ready:
+                continue
+            chunk = os.read(fd, 1 << 16)
+            if not chunk:
+                self.lost()
+            self.buf += chunk
+
+    def execute(self, sql, timeout=None, replay=True):
+        """
+        Run a statement, and return its Result.  Raises ConnectionLost if psql
+        exits, and Hang if there's no response within timeout seconds.  The
+        statement is logged (commented out if it should not be replayed).
+        """
+        if self.proc is None:
+            raise ConnectionLost('')
+        self.err.read()
+        deadline = time.monotonic() + timeout if timeout else None
+        data = '%s\n;\n\\echo %s :SQLSTATE\n\\echo :LAST_ERROR_MESSAGE\n' \
+            '\\echo %s\n' % (sql, MARKER, END_MARKER)
+        if self.log is not None:
+            self.log.statement(sql, self.pid, replay)
+            self.log.check()
+        start = time.monotonic()
+        try:
+            try:
+                self.proc.stdin.write(data.encode())
+                self.proc.stdin.flush()
+            except OSError:
+                self.lost()
+            lines = self.read_output(deadline).split('\n')
+        except ConnectionLost as e:
+            self.log_result('connection lost', start, e.messages)
+            raise
+        except Hang:
+            self.log_result('no response in %d seconds' % timeout, start, '')
+            raise
+        except KeyboardInterrupt:
+            self.log_result('interrupted', start, '')
+            raise
+        messages = self.err.read().decode('utf-8', 'replace')
+        for i in range(len(lines) - 1, -1, -1):
+            if lines[i].startswith(MARKER + ' '):
+                break
+        else:
+            raise Fatal('unexpected output from psql: %s'
+                        % one_line('\n'.join(lines)))
+        sqlstate = lines[i][len(MARKER) + 1:].strip()
+        error = ''
+        if sqlstate != '00000':
+            error = '\n'.join(lines[i + 1:]).strip()
+        self.log_result('ok' if sqlstate == '00000' else 'error %s' % sqlstate,
+                        start, messages)
+        return Result(sqlstate, lines[:i], error, messages)
+
+    def log_result(self, status, start, messages):
+        if self.log is not None:
+            self.log.result(status, (time.monotonic() - start) * 1000,
+                            messages)
+
+    def note(self, text):
+        """Write a comment into the log."""
+        if self.log is not None:
+            self.log.note(text)
+
+    def check(self, sql, timeout=None):
+        """Run a statement that is expected to succeed."""
+        r = self.execute(sql, timeout)
+        if not r.ok:
+            raise Fatal('statement failed (%s): %s\n%s'
+                        % (r.sqlstate, r.error, sql))
+        return r
+
+    def value(self, expr, tail=''):
+        """The value of an expression (None for no rows, NULL is '')."""
+        r = self.check("SELECT 'x' || coalesce((%s)::text, '') %s"
+                       % (expr, tail))
+        return r.lines[0][1:] if r.lines else None
+
+    def connect(self, retry=False):
+        """
+        Connect, make sure lindp is loaded, and apply the settings.  With
+        retry, keep trying for a while (the server may be restarting after
+        a crash).
+        """
+        deadline = time.monotonic() + RECONNECT_TIMEOUT
+        while True:
+            self.start()
+            try:
+                self.init_session()
+                return
+            except ConnectionLost as e:
+                self.close()
+                if not retry or time.monotonic() > deadline:
+                    msgs = [strip_psql_prefix(m)
+                            for m in e.messages.splitlines() if m.strip()]
+                    raise Fatal('could not connect: %s'
+                                % ('; '.join(msgs) or 'psql exited'))
+                time.sleep(1)
+
+    def init_session(self):
+        self.pid = int(self.value('pg_backend_pid()'))
+        check = ("(SELECT vartype FROM pg_settings "
+                 "WHERE name = 'lindp.enabled')")
+        if self.value(check) != 'bool':
+            r = self.execute("LOAD 'lindp'")
+            if not r.ok:
+                raise Fatal('could not load lindp: %s (LOAD requires '
+                            'superuser privileges, unless lindp is preloaded '
+                            'using session_preload_libraries or '
+                            'shared_preload_libraries)' % r.error)
+            if self.value(check) != 'bool':
+                raise Fatal('lindp is not loaded')
+
+        for sql in self.settings + self.warmup:
+            self.check(sql)
+        self.min_messages = self.value(
+            "current_setting('client_min_messages')")
+
+    def reconnect(self):
+        self.close()
+        time.sleep(1)               # let the postmaster notice a crash
+        self.connect(retry=True)
+
+    def check_reconnect(self, sql, timeout=None):
+        """Like check, but reconnect if the connection was lost before."""
+        try:
+            return self.check(sql, timeout)
+        except ConnectionLost:
+            self.reconnect()
+            return self.check(sql, timeout)
+
+    def recover(self):
+        """
+        Recover from a hang: kill psql, reconnect and terminate the backend
+        (it terminates only once it checks for interrupts).
+        """
+        pid = self.pid
+        self.kill()
+        self.connect(retry=True)
+        self.execute('SELECT pg_terminate_backend(%d, 10000)' % pid,
+                     replay=False)
+
+
+# ---------------------------------------------------------------------------
+# Benchmark
+# ---------------------------------------------------------------------------
+
+PLANNERS = ('standard', 'lindp')
+
+
+def session_settings(args, schema):
+    """
+    Settings for planning the queries.  The collapse limits are increased so
+    that each query is planned as a single join problem, and GEQO is disabled
+    so that the standard join search is always the exhaustive DP.  LinDP++ is
+    used for join problems of any size (when enabled).  Self-join elimination
+    is disabled, so that all the relations of queries with self-joins remain
+    in the join problem.  The LinDP++ failures are reported as LOG messages,
+    which are sent to the client too.
+    """
+    limit = max(args.relations, 8)
+    stmts = [
+        'SET search_path = %s' % schema.name,
+        'SET geqo = off',
+        'SET join_collapse_limit = %d' % limit,
+        'SET from_collapse_limit = %d' % limit,
+        'SET lindp.min_relations = 2',
+        'SET enable_self_join_elimination = off',
+        "SET statement_timeout = '%ds'" % args.timeout,
+        'SET client_min_messages = log',
+    ]
+    for name, value in args.set:
+        stmts.append("SELECT set_config('%s', '%s', false)"
+                     % (name, value.replace("'", "''")))
+    return stmts
+
+
+def warmup_sql(schema):
+    """Load the catalog caches for all the tables (relations, statistics)."""
+    stmts = ['SET lindp.enabled = off']
+    for t in schema.tables:
+        cols = [c.name for c in t.columns]
+        stmts.append('EXPLAIN SELECT 1 FROM %s AS a JOIN %s AS b '
+                     'ON %s WHERE %s'
+                     % (t.name, t.name,
+                        ' AND '.join('a.%s = b.%s' % (c, c) for c in cols),
+                        ' AND '.join('a.%s < 1' % c for c in cols)))
+    return stmts
+
+
+def crash_message(messages):
+    """Describe a lost connection, preferably by the LinDP++ messages."""
+    lines = [strip_psql_prefix(m) for m in messages.splitlines() if m.strip()]
+    lindp = [re.sub(r'^[A-Z]+:\s+', '', m) for m in lines if 'LinDP++' in m]
+    if lindp:
+        return one_line('; '.join(lindp))
+    return one_line(lines[0] if lines else 'connection lost')
+
+
+def run_statement(session, sql, timeout):
+    """Run a statement, returning (status, Result or error message)."""
+    try:
+        r = session.execute(sql, timeout)
+    except ConnectionLost as e:
+        session.reconnect()
+        return 'crash', crash_message(e.messages)
+    except Hang:
+        session.recover()
+        return 'hang', 'no response in %d seconds' % timeout
+    if r.ok:
+        return 'ok', r
+    status = 'timeout' if r.sqlstate == '57014' else 'error'
+    return status, one_line('%s: %s' % (r.sqlstate, r.error))
+
+
+def plan_query(session, query, planner, watchdog):
+    """Plan the query with one of the planners, return the results."""
+    res = {'status': 'ok', 'cost': None, 'rows': None, 'ms': None,
+           'error': ''}
+    session.check_reconnect('SET lindp.enabled = %s'
+                            % ('on' if planner == 'lindp' else 'off'),
+                            watchdog)
+    status, r = run_statement(session, 'EXPLAIN (FORMAT JSON, SUMMARY ON)\n'
+                              + query.sql, watchdog)
+    if status != 'ok':
+        res['status'], res['error'] = status, r
+        return res
+    try:
+        explain = json.loads('\n'.join(r.lines))[0]
+        res['cost'] = float(explain['Plan']['Total Cost'])
+        res['rows'] = float(explain['Plan']['Plan Rows'])
+        res['ms'] = float(explain['Planning Time'])
+    except (ValueError, LookupError, TypeError) as e:
+        res['status'] = 'error'
+        res['error'] = one_line('unexpected EXPLAIN output (%s): %s'
+                                % (e, '\n'.join(r.lines)))
+    return res
+
+
+def verify_query(session, query, watchdog):
+    """
+    Sizes of the join problems planned by LinDP++, from the DEBUG1 messages
+    listing the linearizations (each join problem lists linearization 0).
+    """
+    session.check_reconnect('SET lindp.enabled = on', watchdog)
+    session.check_reconnect('SET client_min_messages = debug1', watchdog)
+    status, r = run_statement(session, 'EXPLAIN\n' + query.sql, watchdog)
+    if status in ('crash', 'hang'):
+        return status               # reconnected, with the original settings
+    session.check_reconnect('SET client_min_messages = %s'
+                            % session.min_messages, watchdog)
+    if status != 'ok':
+        return status
+    sizes = []
+    for line in r.messages.splitlines():
+        m = re.search(r'LinDP\+\+ linearization 0 \(start \d+, cost [^)]*\):'
+                      r'([\d ]*)$', line)
+        if m:
+            sizes.append(str(len(m.group(1).split())))
+    return '+'.join(sizes) or '0'
+
+
+def fmt(value, decimals=2):
+    if value is None:
+        return ''
+    if abs(value) >= 1e15:
+        return '%.6e' % value
+    return '%.*f' % (decimals, value)
+
+
+def cost_ratio(std, lin):
+    if std['status'] != 'ok' or lin['status'] != 'ok' or std['cost'] <= 0:
+        return None
+    return lin['cost'] / std['cost']
+
+
+class Summary:
+    def __init__(self, args):
+        self.args = args
+        self.results = []           # (std, lin, join_problems)
+
+    def add(self, std, lin, problems):
+        self.results.append((std, lin, problems))
+
+    def report(self):
+        args = self.args
+        res = self.results
+        out = ['lindp_bench: seed %d, %d relations, %d of %d queries planned'
+               % (args.seed, args.relations, len(res), args.queries)]
+        both = [(s, l) for s, l, _ in res
+                if s['status'] == 'ok' and l['status'] == 'ok']
+        out.append('  planned by both: %d' % len(both))
+        if both:
+            cheaper = sum(1 for s, l in both if l['cost'] < s['cost'])
+            equal = sum(1 for s, l in both if l['cost'] == s['cost'])
+            out.append('  lindp cheaper: %d, equal: %d, more expensive: %d'
+                       % (cheaper, equal, len(both) - cheaper - equal))
+            ratios = sorted(cost_ratio(s, l) for s, l in both
+                            if cost_ratio(s, l) is not None)
+            if ratios:
+                positive = [r for r in ratios if r > 0]
+                gmean = math.exp(sum(math.log(r) for r in positive)
+                                 / max(len(positive), 1))
+                n = len(ratios)
+                median = (ratios[(n - 1) // 2] + ratios[n // 2]) / 2
+                out.append('  cost ratio (lindp/standard): geometric mean '
+                           '%.4f, median %.4f, min %.4f, max %.4f'
+                           % (gmean, median, ratios[0], ratios[-1]))
+            out.append('  planning time: standard %.1f ms, lindp %.1f ms'
+                       % (sum(s['ms'] for s, l in both),
+                          sum(l['ms'] for s, l in both)))
+        for i, planner in enumerate(PLANNERS):
+            failures = {}
+            for r in res:
+                status = r[i]['status']
+                if status != 'ok':
+                    failures[status] = failures.get(status, 0) + 1
+            if failures:
+                out.append('  %s failures: %s' % (planner, ', '.join(
+                    '%s %d' % (k, failures[k]) for k in sorted(failures))))
+        if args.verify:
+            verified = [p for _, _, p in res if p]
+            single = sum(1 for p in verified if p == str(args.relations))
+            out.append('  single join problem of %d relations: %d of %d '
+                       'verified queries' % (args.relations, single,
+                                             len(verified)))
+        return '\n'.join(out)
+
+
+def progress(session, msg):
+    """Report the progress (unless quiet), and write it into the log."""
+    if not session.args.quiet:
+        log(msg)
+    session.note(msg)
+
+
+def comment_sql(schema, fingerprint):
+    return "COMMENT ON SCHEMA %s IS '%s'" % (schema.name, fingerprint)
+
+
+def prepare_schema(session, schema, setup, fingerprint, args):
+    """Create the schema, unless it exists already (with the same data)."""
+    comment = session.value("obj_description(oid, 'pg_namespace')",
+                            "FROM pg_namespace WHERE nspname = '%s'"
+                            % schema.name)
+    if comment == fingerprint and not args.recreate:
+        progress(session, 'using existing schema %s' % schema.name)
+        session.note('statements creating the schema (not executed):\n\n'
+                     + '\n'.join('%s;' % sql for sql in
+                                 setup + [comment_sql(schema, fingerprint)]))
+        return
+    if comment is not None:
+        progress(session, 'dropping schema %s' % schema.name)
+        session.check('DROP SCHEMA %s CASCADE' % schema.name)
+    progress(session, 'creating schema %s (%d tables, %d rows)'
+             % (schema.name, len(schema.tables),
+                sum(t.rows for t in schema.tables)))
+    rows = dict((t.name, t.rows) for t in schema.tables)
+    session.check('SET statement_timeout = 0')
+    session.check('SET client_min_messages = warning')
+    loading = False
+    for sql in setup:
+        m = re.match(r'INSERT INTO (\w+)', sql)
+        if m:
+            name = m.group(1)
+            progress(session, '  loading %s (%d rows)' % (name, rows[name]))
+            loading = True
+        elif loading and not sql.startswith('SELECT setseed'):
+            progress(session, '  creating indexes, vacuuming and analyzing')
+            loading = False
+        session.check(sql)
+    session.check(comment_sql(schema, fingerprint))
+    for sql in session.settings:
+        session.check(sql)
+
+
+def description(args):
+    return 'seed %d, %d relations, %d queries%s' \
+        % (args.seed, args.relations, args.queries,
+           ', FULL joins' if args.full_joins else '')
+
+
+def write_sql_header(out, args, schema, setup, fingerprint, settings):
+    out.write('-- lindp_bench: %s\n\n' % description(args))
+    out.write('DROP SCHEMA IF EXISTS %s CASCADE;\n' % schema.name)
+    for sql in setup + [comment_sql(schema, fingerprint)]:
+        out.write('%s;\n' % sql)
+    out.write("\nLOAD 'lindp';\n")
+    for sql in settings:
+        out.write('%s;\n' % sql)
+    out.write('\n')
+    out.flush()
+
+
+def write_sql_query(out, query):
+    out.write('-- query %d\n%s;\n\n' % (query.num, query.sql))
+    out.flush()
+
+
+def progress_line(args, num, std, lin):
+    parts = []
+    for name, r in (('standard', std), ('lindp', lin)):
+        if r['status'] == 'ok':
+            parts.append('%s %s (%.1f ms)' % (name, fmt(r['cost']), r['ms']))
+        else:
+            parts.append('%s %s' % (name, r['status'].upper()))
+    ratio = cost_ratio(std, lin)
+    if ratio is not None:
+        parts.append('ratio %.4f' % ratio)
+    return 'query %d/%d: %s' % (num, args.queries, ', '.join(parts))
+
+
+def run_queries(args, session, schema, writer, output, sqlfile, summary):
+    watchdog = 2 * args.timeout + 30 if args.timeout > 0 else None
+    for num in range(1, args.queries + 1):
+        query = generate_query(schema, args.seed, args.relations, num,
+                               args.full_joins)
+        if sqlfile is not None:
+            write_sql_query(sqlfile, query)
+        session.note('query %d/%d' % (num, args.queries))
+
+        # alternate the order, so that neither planner benefits from caching
+        res = {}
+        for planner in (PLANNERS if num % 2 else PLANNERS[::-1]):
+            res[planner] = plan_query(session, query, planner, watchdog)
+        std, lin = res['standard'], res['lindp']
+
+        problems = ''
+        if args.verify and lin['status'] == 'ok':
+            problems = verify_query(session, query, watchdog)
+
+        ratio = cost_ratio(std, lin)
+        row = {
+            'seed': args.seed, 'relations': args.relations, 'query': num,
+            'standard_status': std['status'],
+            'standard_cost': fmt(std['cost']),
+            'standard_rows': fmt(std['rows'], 0),
+            'standard_planning_ms': fmt(std['ms'], 3),
+            'lindp_status': lin['status'],
+            'lindp_cost': fmt(lin['cost']),
+            'lindp_rows': fmt(lin['rows'], 0),
+            'lindp_planning_ms': fmt(lin['ms'], 3),
+            'cost_ratio': '' if ratio is None else '%.6f' % ratio,
+            'join_problems': problems,
+            'standard_error': std['error'],
+            'lindp_error': lin['error'],
+        }
+        row.update(query.features)
+        writer.writerow(row)
+        output.flush()
+        summary.add(std, lin, problems)
+        progress(session, progress_line(args, num, std, lin))
+
+
+def write_log_header(slog, args):
+    slog.write('-- lindp_bench: %s\n'
+               '-- command: %s\n'
+               '-- started %s\n'
+               '--\n'
+               '-- The statements executed by lindp_bench, each with the '
+               'time and backend\n'
+               '-- PID, the result and the server messages.\n'
+               % (description(args), args.command, timestamp()))
+
+
+def run(args, schema, setup, fingerprint, settings):
+    output_name = args.output
+    sqlfile = None
+    output = None
+    session = Session(args, settings)
+    summary = Summary(args)
+    failure = None
+    interrupted = False
+    try:
+        if args.log is not None:
+            session.log = StatementLog(sys.stdout if args.log == '-'
+                                       else open(args.log, 'w'))
+            write_log_header(session.log, args)
+        if args.sql is not None:
+            sqlfile = sys.stdout if args.sql == '-' else open(args.sql, 'w')
+            write_sql_header(sqlfile, args, schema, setup, fingerprint,
+                             settings)
+        session.connect()
+        prepare_schema(session, schema, setup, fingerprint, args)
+        session.warmup = warmup_sql(schema)
+        for sql in session.warmup:
+            session.check(sql)
+
+        if output_name == '-':
+            output = sys.stdout
+        else:
+            output = open(output_name, 'w', newline='')
+        writer = csv.DictWriter(output, CSV_FIELDS, lineterminator='\n')
+        writer.writeheader()
+        output.flush()
+        run_queries(args, session, schema, writer, output, sqlfile, summary)
+    except KeyboardInterrupt:
+        interrupted = True
+        failure = 'interrupted'
+    except ConnectionLost as e:
+        failure = 'connection lost: %s' % crash_message(e.messages)
+    except Hang:
+        failure = 'no response from the server'
+    except (Fatal, OSError) as e:
+        failure = str(e)
+
+    if summary.results:
+        report = summary.report()
+        log(report)
+        session.note(report)
+    if output is not None and output is not sys.stdout:
+        output.close()
+        progress(session, 'results written to %s' % output_name)
+    if sqlfile is not None and sqlfile is not sys.stdout:
+        sqlfile.close()
+
+    if failure is None and args.drop:
+        try:
+            session.check('DROP SCHEMA %s CASCADE' % schema.name)
+            progress(session, 'dropped schema %s' % schema.name)
+        except (ConnectionLost, Hang, Fatal) as e:
+            failure = 'could not drop schema %s: %s' % (schema.name, e)
+
+    if failure is not None:
+        session.kill()
+        log('lindp_bench: %s' % failure)
+        session.note('lindp_bench: %s' % failure)
+    else:
+        session.close()
+    if session.log is not None:
+        session.log.close()
+        if failure is None and session.log.error is not None:
+            failure = session.log.error
+            log('lindp_bench: %s' % failure)
+    if failure is not None:
+        return 130 if interrupted else 1
+    return 0
+
+
+def int_arg(minimum):
+    def parse(s):
+        try:
+            value = int(s)
+        except ValueError:
+            raise argparse.ArgumentTypeError('invalid integer value: "%s"' % s)
+        if value < minimum:
+            raise argparse.ArgumentTypeError('must be at least %d' % minimum)
+        return value
+    return parse
+
+
+def setting_arg(s):
+    name, sep, value = s.partition('=')
+    name = name.strip()
+    if not sep or not re.match(r'^[A-Za-z_][A-Za-z0-9_.]*$', name):
+        raise argparse.ArgumentTypeError('invalid setting "%s" (expected '
+                                         'NAME=VALUE)' % s)
+    return name, value
+
+
+def parse_args(argv):
+    p = argparse.ArgumentParser(
+        prog='lindp_bench.py', add_help=False,
+        description='Join search benchmark, comparing the costs of plans '
+        'produced by LinDP++ (contrib/lindp) and by standard_join_search for '
+        'random queries on a random schema.  The schema, the data and the '
+        'queries are determined by the seed and the number of relations.')
+    p.add_argument('seed', type=int_arg(0),
+                   help='seed for the random number generator')
+    p.add_argument('relations', type=int_arg(2),
+                   help='number of relations joined by each query')
+    p.add_argument('queries', type=int_arg(1), help='number of queries')
+
+    g = p.add_argument_group('connection options')
+    g.add_argument('-h', '--host', help='database server host or socket '
+                   'directory')
+    g.add_argument('-p', '--port', help='database server port')
+    g.add_argument('-U', '--username', help='database user name')
+    g.add_argument('-d', '--dbname', help='database name')
+    g.add_argument('--psql', default='psql', metavar='PATH',
+                   help='psql executable (default: psql in PATH)')
+
+    g = p.add_argument_group('options')
+    g.add_argument('-o', '--output', metavar='FILE',
+                   help='CSV file for the results, "-" for stdout (default: '
+                   'lindp_bench_SEED_RELATIONS_QUERIES.csv)')
+    g.add_argument('--sql', metavar='FILE',
+                   help='write the SQL script (schema, settings, queries) '
+                   'into the file, "-" for stdout')
+    g.add_argument('--log', metavar='FILE',
+                   help='write all the statements executed (schema, '
+                   'settings, queries) into the file, with timestamps, '
+                   'results and server messages, "-" for stdout')
+    g.add_argument('--dry-run', action='store_true',
+                   help='only write the SQL script (to the --sql file or '
+                   'stdout), without connecting to the database')
+    g.add_argument('--full-joins', action='store_true',
+                   help='generate FULL joins too (each FULL join splits the '
+                   'query into multiple join problems)')
+    g.add_argument('--timeout', type=int_arg(0), default=60, metavar='SECS',
+                   help='statement_timeout for planning a query, 0 disables '
+                   'it (default: 60)')
+    g.add_argument('--set', type=setting_arg, action='append', default=[],
+                   metavar='NAME=VALUE',
+                   help='set a configuration parameter (after the benchmark '
+                   'settings), may be repeated')
+    g.add_argument('--verify', action='store_true',
+                   help='plan each query once more with LinDP++ to check the '
+                   'join problem sizes (from DEBUG1 messages)')
+    g.add_argument('--min-rows', type=int_arg(1), default=1, metavar='N',
+                   help='minimum number of rows in a table (default: 1)')
+    g.add_argument('--max-rows', type=int_arg(1), default=1000000,
+                   metavar='N',
+                   help='maximum number of rows in a table (default: 1000000)')
+    g.add_argument('--recreate', action='store_true',
+                   help='recreate the schema, even if it exists already')
+    g.add_argument('--drop', action='store_true',
+                   help='drop the schema at the end')
+    g.add_argument('-q', '--quiet', action='store_true',
+                   help='do not print the progress')
+    g.add_argument('-?', '--help', action='help',
+                   help='show this help, then exit')
+
+    args = p.parse_args(argv)
+    args.command = ' '.join(shlex.quote(a) for a in
+                            [p.prog] + (sys.argv[1:] if argv is None
+                                        else list(argv)))
+    if args.min_rows > args.max_rows:
+        p.error('--min-rows must not exceed --max-rows')
+    if args.dry_run:
+        if args.log is not None:
+            p.error('--log cannot be used with --dry-run (use --sql)')
+        return args
+
+    if args.output is None:
+        args.output = 'lindp_bench_%d_%d_%d.csv' % (args.seed, args.relations,
+                                                    args.queries)
+    files = [(opt, name) for opt, name in (('--output', args.output),
+                                           ('--sql', args.sql),
+                                           ('--log', args.log))
+             if name is not None]
+    if sum(1 for _, name in files if name == '-') > 1:
+        p.error('only one of --output, --sql and --log can be written to '
+                'stdout')
+    paths = {}
+    for opt, name in files:
+        if name != '-':
+            path = os.path.realpath(name)
+            if path in paths:
+                p.error('%s and %s cannot be the same file (%s)'
+                        % (paths[path], opt, name))
+            paths[path] = opt
+    return args
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    schema = generate_schema(args.seed, args.relations, args.min_rows,
+                             args.max_rows)
+    setup = schema_sql(schema)
+    fingerprint = schema_fingerprint(setup)
+    settings = session_settings(args, schema)
+
+    if not args.dry_run:
+        return run(args, schema, setup, fingerprint, settings)
+
+    out = sys.stdout if args.sql in (None, '-') else open(args.sql, 'w')
+    write_sql_header(out, args, schema, setup, fingerprint, settings)
+    for num in range(1, args.queries + 1):
+        write_sql_query(out, generate_query(schema, args.seed, args.relations,
+                                            num, args.full_joins))
+    if out is not sys.stdout:
+        out.close()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

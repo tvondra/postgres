@@ -124,31 +124,47 @@ query are random:
   - multiple items in the FROM list, joined by clauses in WHERE (or not
     joined at all, i.e. cartesian products)
   - nested joins, and joins wrapped in subqueries (derived tables), possibly
-    LATERAL (correlated in WHERE, and pulled up by the planner)
+    LATERAL (correlated in WHERE, and pulled up by the planner), with the
+    inner joins at the top of the subquery sometimes written as a FROM list
+    (FROM a, b WHERE ...)
   - LATERAL subqueries, pulled up by the planner or not (OFFSET 0, LIMIT,
-    aggregates), some with a column computed from the referenced relations
+    aggregates), some with a column computed from the referenced relations;
+    the ones not pulled up (and LATERAL functions) within LATERAL derived
+    tables may reference the relations the derived tables are LATERAL to
   - joins of LATERAL items with no join clause (ON true), correlated only by
     the references to the left side
   - generate_series() functions in FROM, LATERAL or with constant arguments
   - simple subqueries with an extra (computed or constant) column, pulled up
     by the planner (with PlaceHolderVars under outer joins)
+  - extra columns of subqueries on the nullable side of outer joins, which
+    become PlaceHolderVars: FROM-less LATERAL subqueries, LATERAL (SELECT
+    expr AS v), joined to a subtree by CROSS JOIN or by JOIN ON a.x = s.v
+    (the planner removes them), and an extra column v of derived tables; v
+    is a constant, or coalesce() of columns of relations within the
+    subquery, and of a relation outside of it the subquery is LATERAL to
+    (a LATERAL derived table is then sometimes correlated only by v, with
+    no WHERE clause); v is referenced in the target list, and in join
+    clauses in WHERE
   - EXISTS, NOT EXISTS and IN sublinks, in WHERE and in ON clauses (pulled up
     as semi and anti joins)
   - a random number of join clauses: foreign key joins, joins on the id
-    columns (equivalence classes of many relations), equalities, expressions,
-    inequalities, OR clauses, complex clauses (see below), and non-strict
-    clauses
+    columns (equivalence classes of many relations), equalities, expressions
+    (also of both relations on one side, a.x + b.z = b.y), inequalities, OR
+    clauses, complex clauses (see below), and non-strict clauses
   - extra join clauses between random relations (cyclic join graphs), also in
     ON clauses of outer joins, referencing the nullable sides of lower outer
     joins
-  - restrictions on random columns
+  - restrictions on random columns, and comparisons of two columns of a
+    relation
 
 Some of the join clauses are complex, referencing three or four relations
 (equalities and inequalities), with one or two relations on each side, e.g.
 t1.a + t2.b = t3.c or t1.a + t2.b = t3.c + t4.d.  With --no-complex-clauses,
 each join clause references two relations: there are no complex clauses, the
 pulled-up LATERAL subqueries have no column computed from other relations,
-and the merged columns of FULL joins (see below) are coalesce(a.x, constant).
+the extra columns of subqueries on the nullable side of outer joins reference
+at most one relation (within the subquery), and the merged columns of FULL
+joins (see below) are coalesce(a.x, constant).
 
 The joins of a query are either sparse or dense (by default, both kinds of
 queries are generated, --sparse or --dense generates only one kind).  In
@@ -185,9 +201,9 @@ The benchmark sets
 
   - join_collapse_limit and from_collapse_limit to RELATIONS (at least 8), so
     that each query is planned as a single join problem of all its relations
-    (all the subqueries and sublinks are pulled up, and the LATERAL
-    subqueries planned separately contain a single table), unless the query
-    has FULL joins
+    (all the subqueries and sublinks are pulled up, the FROM-less subqueries
+    are removed, and the LATERAL subqueries planned separately contain a
+    single table), unless the query has FULL joins
   - geqo = off, so that the standard join search is used for any number of
     relations
   - lindp.min_relations = 2, so that LinDP++ is used for any join problem
@@ -199,9 +215,10 @@ The benchmark sets
 
 The other lindp settings (and lindp.seeds without --seeds) are left at their
 defaults (e.g. lindp.max_relations, above which LinDP++ uses iterative DP),
-and can be changed using --set.  The lindp library is loaded by LOAD, unless
-it's already loaded (LOAD requires superuser privileges, unless the library
-is preloaded).
+and can be changed using --set (e.g. --set lindp.max_relations=3, to plan
+most join problems by the iterative DP).  The lindp library is loaded by
+LOAD, unless it's already loaded (LOAD requires superuser privileges, unless
+the library is preloaded).
 
 Each query is planned by EXPLAIN (FORMAT JSON, SUMMARY ON) twice, with
 lindp.enabled off (the standard join search) and on (LinDP++), in alternating

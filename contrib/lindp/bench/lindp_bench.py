@@ -384,7 +384,24 @@ class Derived(Node):
         self.visible = []           # relations it may reference (LATERAL)
         self.anchor = []            # candidates for the first correlation
         self.refs = []              # relations it references (LATERAL)
+        self.extra_expr = None      # extra column v (under an outer join)
+        self.extra_rels = set()     # relations a reference to v depends on
+        self.uncorrelated = False   # LATERAL only through v (no WHERE)
         child.parent = self
+
+
+class Values(Node):
+    """
+    A FROM-less LATERAL subquery, LATERAL (SELECT expr AS v), joined to a
+    subtree on the nullable side of an outer join.  The planner pulls it up
+    and removes it, so v (a PlaceHolderVar) is evaluated at the subtree.
+    """
+
+    def __init__(self, alias):
+        self.alias = alias
+        self.refs = []              # relations it references
+        self.extra_expr = None
+        self.extra_rels = set()
 
 
 class SemiBlock:
@@ -424,15 +441,25 @@ class QueryGenerator:
     the planner), and LATERAL subqueries (pulled up or not), whose output may
     reference another relation (a lateral PlaceHolderVar, when pulled up to
     the nullable side of an outer join).  Subtrees may be wrapped in
-    subqueries (pulled up by the planner), LATERAL ones too.  Each join gets a
+    subqueries (pulled up by the planner), LATERAL ones too, and the inner
+    joins at the top of a subquery are sometimes written as a FROM list.  The
+    LATERAL subqueries not pulled up and the LATERAL functions within LATERAL
+    subqueries may reference the relations those are LATERAL to.  Subtrees on
+    the nullable side of outer joins may be joined to FROM-less LATERAL
+    subqueries (removed by the planner), and subqueries there may get an
+    extra column, a constant or an expression of their relations and of the
+    relations they are LATERAL to (some are then correlated only by it).  The
+    extra columns become PlaceHolderVars evaluated at the subtrees, and are
+    referenced in the target list and in join clauses.  Each join gets a
     clause connecting its two sides (preferably a foreign key join, or a join
     of the id columns, making equivalence classes of many relations), except
     that a join of a LATERAL item may be ON true, joined only by the lateral
     references.  Extra join clauses may be added anywhere, making the query
     graph cyclic.  Some join clauses are complex, referencing three or four
-    relations (a.x + c.z = b.y, a.x + c.z = b.y + d.w), and the clauses of
-    outer joins may reference the nullable sides of lower outer joins on
-    their non-nullable side.
+    relations (a.x + c.z = b.y, a.x + c.z = b.y + d.w), some clauses of two
+    relations have an expression of both on one side (a.x + b.z = b.y), and
+    the clauses of outer joins may reference the nullable sides of lower
+    outer joins on their non-nullable side.
 
     The joins of a query are sparse or dense (density, chosen randomly if
     None).  In sparse queries, each relation is joined to a few other
@@ -449,19 +476,22 @@ class QueryGenerator:
 
     Without complex_clauses, each join clause references two relations: no
     complex clauses are generated, the columns of pulled-up LATERAL
-    subqueries do not reference other relations, and merged columns of FULL
-    joins (see below) are coalesce(a.x, k).
+    subqueries do not reference other relations, the extra columns of
+    subqueries under outer joins reference at most one relation (within the
+    subquery), and merged columns of FULL joins (see below) are
+    coalesce(a.x, k).
 
     All the subqueries and sublinks are pulled up by the planner, and so with
     the collapse limits set high enough, the query is a single join problem
     of all its relations.  Lateral subqueries with OFFSET 0, LIMIT or
     aggregates are planned separately, but contain only a single table, and
     count as one relation of the join problem.  LATERAL subqueries wrapping
-    joins reference only relations within the lowest outer join containing
-    them (the planner would not pull them up otherwise), and semi and anti
-    joins count as outer joins in this regard.  So they have no sublinks in
-    WHERE, and sublinks in ON clauses above them are put there only if the
-    semi or anti join includes the relations they reference.
+    joins (and the FROM-less ones) reference only relations within the
+    lowest outer join containing them (the planner would not pull them up
+    otherwise), and semi and anti joins count as outer joins in this regard.
+    So they have no sublinks in WHERE, and sublinks in ON clauses above them
+    are put there only if the semi or anti join includes the relations they
+    reference.
 
     FULL joins are generated only with full_joins, because the planner plans
     the two sides of each FULL join as separate join problems, and the FULL
@@ -494,6 +524,7 @@ class QueryGenerator:
         self.items = []             # roots of the FROM items
         self.joins = []
         self.derived = []
+        self.values = []
         self.where = []             # quals (str) and SemiBlocks
         self.blocks = []
         self.nclauses = 0
@@ -530,7 +561,7 @@ class QueryGenerator:
             # plain inner joins
             p.update(outer=0.0, right=0.0, cross=0.0, lateral=0.0, semi=0.0,
                      wrapper=0.0, derived=0.0, items=0.0, function=0.0,
-                     full=0.0)
+                     full=0.0, phv=0.0)
         else:
             p.update(outer=rng.choice([0.0, 0.1, 0.3, 0.5]),
                      right=rng.choice([0.0, 0.3, 0.5]),
@@ -544,6 +575,8 @@ class QueryGenerator:
             # without full_joins, don't draw, so that the queries are the same
             p['full'] = (rng.choice([0.05, 0.1, 0.2, 0.4])
                          if self.full_joins else 0.0)
+            # extra columns of subqueries under outer joins (PlaceHolderVars)
+            p['phv'] = rng.choice([0.0, 0.3, 0.6])
         # probability of an extra join clause for each pair of relations
         # (drawn only for dense queries, so that sparse ones are the same)
         p['dense'] = 0.0
@@ -558,10 +591,23 @@ class QueryGenerator:
     def rels_of(node):
         if isinstance(node, Leaf):
             return [node.rel]
+        if isinstance(node, Values):
+            return []
         if isinstance(node, Derived):
             return QueryGenerator.rels_of(node.child)
         return QueryGenerator.rels_of(node.left) + \
             QueryGenerator.rels_of(node.right)
+
+    @staticmethod
+    def nodes(node):
+        """The subtree of the join tree (preorder)."""
+        result = [node]
+        if isinstance(node, Join):
+            result += QueryGenerator.nodes(node.left) + \
+                QueryGenerator.nodes(node.right)
+        elif isinstance(node, Derived):
+            result += QueryGenerator.nodes(node.child)
+        return result
 
     @staticmethod
     def chain(node):
@@ -581,7 +627,14 @@ class QueryGenerator:
         Is the relation on the nullable side of an outer join within the
         subtree (or anywhere, if root is None)?
         """
-        node = rel.leaf
+        return QueryGenerator.nulled(rel.leaf, root)
+
+    @staticmethod
+    def nulled(node, root):
+        """
+        Is the node on the nullable side of an outer join within the subtree
+        (or anywhere, if root is None)?
+        """
         while node is not root and node.parent is not None:
             parent = node.parent
             if isinstance(parent, Join):
@@ -625,12 +678,14 @@ class QueryGenerator:
     def semi_safe(self, node):
         """
         Can a semi or anti join be placed above the node?  The planner would
-        not pull up LATERAL derived tables within it, referencing relations
-        outside of it (a semi or anti join is an outer join in this regard).
+        not pull up LATERAL derived tables (and FROM-less subqueries) within
+        it, referencing relations outside of it (a semi or anti join is an
+        outer join in this regard).
         """
         within = self.rels_of(node)
-        return all(r in within for d in self.derived
-                   if d.lateral and self.lca(node, d) is node for r in d.refs)
+        return all(r in within for d in self.derived + self.values
+                   if (isinstance(d, Values) or d.lateral) and
+                   self.lca(node, d) is node for r in d.refs)
 
     @staticmethod
     def lca(a, b):
@@ -692,14 +747,20 @@ class QueryGenerator:
         which expose the column as <alias>_<column>.  Within a join clause,
         the relation is recorded as referenced by it (with the relations the
         column references, for an extra column of a pulled-up subquery).
+        The relation may also be a derived table or a FROM-less subquery,
+        with the extra column v.
         """
         if self.clause_rels is not None:
-            self.clause_rels.add(rel)
+            if isinstance(rel, Rel):
+                self.clause_rels.add(rel)
             if col == 'v':
                 self.clause_rels.update(rel.extra_rels)
-        if rel.kind == 'semi':
+        if not isinstance(rel, Rel):
+            chain = self.chain(rel)
+        elif rel.kind == 'semi':
             return '%s.%s' % (rel.alias, col)
-        chain = self.chain(rel.leaf)
+        else:
+            chain = self.chain(rel.leaf)
         k = len(scope)
         assert chain[:k] == scope
         if len(chain) == k:
@@ -708,6 +769,19 @@ class QueryGenerator:
             if (rel, col) not in d.exposed:
                 d.exposed.append((rel, col))
         return '%s.%s_%s' % (chain[k].alias, rel.alias, col)
+
+    def outer_ref(self, rel, col, scope):
+        """
+        Reference to a column of a relation, from a place within the given
+        derived tables, where the relation may be outside some of them (a
+        relation visible to a LATERAL derived table, referenced from within
+        it).
+        """
+        chain = self.chain(rel.leaf)
+        k = 0
+        while k < min(len(chain), len(scope)) and chain[k] is scope[k]:
+            k += 1
+        return self.ref(rel, col, scope[:k])
 
     def refs(self, scope):
         return lambda rel, col: self.ref(rel, col, scope)
@@ -874,6 +948,12 @@ class QueryGenerator:
             x2 = ref(a, rng.choice(cols(a)).name)
             y2 = ref(b, rng.choice(cols(b)).name)
             return '(%s = %s OR %s = %s)' % (x, y, x2, y2)
+        if kind == 3 and not equi and \
+                (third is None or rng.random() < 0.2):
+            # a complex clause of two relations, an expression of both
+            # relations on one side (not hash-joinable)
+            z = ref(b, rng.choice(cols(b)).name)
+            return '%s + %s %s %s' % (x, z, rng.choice(['=', '=', '<']), y)
         if kind == 3 and third is not None:
             z = ref(third, rng.choice(cols(third)).name)
             if fourth is not None and rng.random() < 0.5:
@@ -994,16 +1074,20 @@ class QueryGenerator:
                 continue
             parent = join.parent
             d = Derived('d%d' % (len(self.derived) + 1), join)
-            d.parent = parent
-            if parent is None:
-                self.items[self.items.index(join)] = d
-            elif isinstance(parent, Derived):
-                parent.child = d
-            elif parent.left is join:
-                parent.left = d
-            else:
-                parent.right = d
+            self.replace(join, parent, d)
             self.derived.append(d)
+
+    def replace(self, node, parent, new):
+        """Put the new node in place of the node (a child of parent)."""
+        new.parent = parent
+        if parent is None:
+            self.items[self.items.index(node)] = new
+        elif isinstance(parent, Derived):
+            parent.child = new
+        elif parent.left is node:
+            parent.left = new
+        else:
+            parent.right = new
 
     def preorder_joins(self):
         result = []
@@ -1020,16 +1104,35 @@ class QueryGenerator:
             walk(item)
         return result
 
+    def outer_visible(self, node):
+        """
+        Relations visible to the LATERAL derived tables containing the node,
+        outside of them.  The non-pulled-up LATERAL subqueries and functions
+        within the derived tables may reference them too (the pulled-up ones
+        may not, the planner would not pull up the derived table if their
+        quals end up under an outer join within it).
+        """
+        return [r for d in self.chain(node) if d.lateral for r in d.visible]
+
     def choose_leaf_kinds(self):
         rng = self.rng
         for rel in self.from_rels:
             rel.visible = self.visible_rels(rel.leaf)
+            outer = self.outer_visible(rel.leaf)
+            # more often within LATERAL derived tables, so that the relations
+            # visible to them are referenced both directly (by non-pulled-up
+            # subqueries) and through their extra columns (PlaceHolderVars)
+            prob = self.p['lateral'] * (2 if outer else 1)
             if rng.random() < self.p['function']:
-                self.make_function(rel)
-            elif rel.visible and rng.random() < self.p['lateral']:
+                self.make_function(rel, outer)
+            elif (rel.visible or outer) and rng.random() < prob:
                 rel.kind = 'lateral'
                 rel.flavor = rng.choice(['plain', 'offset', 'offset', 'limit',
                                          'agg'])
+                if rel.flavor == 'plain' and not rel.visible:
+                    rel.flavor = 'offset'
+                if rel.flavor != 'plain':
+                    rel.visible = rel.visible + outer
                 rel.anchor = self.correlated(rel.leaf, rel.visible)
                 # the extra column of a pulled-up subquery references another
                 # relation, making the clauses referencing it complex
@@ -1061,20 +1164,23 @@ class QueryGenerator:
                     rel.extra_expr = '%s.%s' % (rel.alias, c.name)
                     rel.extra = Column('v', 'extra', c.lo, c.hi, c.nullable)
 
-    def make_function(self, rel):
+    def make_function(self, rel, outer):
         """
         Replace the table by generate_series() with a column v: a LATERAL one
         with an argument referencing a visible relation (estimated at 1000
-        rows), or one with constant arguments (estimated exactly).
+        rows), or one with constant arguments (estimated exactly).  Within a
+        LATERAL derived table, the visible relations include the relations
+        visible to the derived table.
         """
         rng = self.rng
         rel.kind = 'function'
-        if rel.visible and rng.random() < 0.7:
+        if (rel.visible or outer) and rng.random() < 0.7:
             rel.flavor = 'lateral'
+            rel.visible = rel.visible + outer
             rel.anchor = self.correlated(rel.leaf, rel.visible)
             other = rng.choice(rel.anchor)
             c = rng.choice(other.cols())
-            x = self.ref(other, c.name, self.chain(rel.leaf))
+            x = self.outer_ref(other, c.name, self.chain(rel.leaf))
             if rng.random() < 0.5:
                 rel.func = 'LATERAL generate_series(1, %s)' % x
                 lo, hi = 1, max(c.hi, 1)
@@ -1100,7 +1206,7 @@ class QueryGenerator:
         c = rng.choice(rel.table.columns)
         oc = rng.choice(other.cols())
         x = '%s.%s' % (rel.alias, c.name)
-        y = self.ref(other, oc.name, self.chain(rel.leaf))
+        y = self.outer_ref(other, oc.name, self.chain(rel.leaf))
         if rel.flavor == 'plain':
             # pulled up, so the clauses referencing v reference other too
             rel.extra_rels = {other}
@@ -1120,6 +1226,10 @@ class QueryGenerator:
         Make some derived tables LATERAL.  They reference only relations
         within the lowest outer join containing them, so that the planner
         pulls them up (instead of planning them as separate join problems).
+        The ones on the nullable side of an outer join are made LATERAL more
+        often, as their extra columns (see choose_derived_extra) referencing
+        the relations they are LATERAL to make PlaceHolderVars with lateral
+        references.
         """
         for d in self.derived:
             visible = self.visible_rels(d)
@@ -1127,10 +1237,164 @@ class QueryGenerator:
             if oj is not None:
                 within = self.rels_of(oj)
                 visible = [r for r in visible if r in within]
-            if visible and self.rng.random() < self.p['lateral']:
+            prob = self.p['lateral']
+            if prob and self.nulled(d, None):
+                prob = max(prob, self.p['phv'])
+            if visible and self.rng.random() < prob:
                 d.lateral = True
                 d.visible = visible
                 d.anchor = self.correlated(d, visible)
+
+    def phv_expr(self, inner, outer, iref, oref):
+        """
+        The extra column v of a subquery on the nullable side of an outer
+        join (a PlaceHolderVar, when referenced above the outer join): a
+        constant, or coalesce() of columns of relations within the subquery
+        (inner, referenced by iref) and of a relation outside it (outer,
+        referenced by oref, for a LATERAL subquery).  Returns the expression,
+        the relations a reference to the column depends on (the relations the
+        PlaceHolderVar is evaluated at and references), and the kind of the
+        expression.  Without complex clauses, it references at most one
+        relation, within the subquery.
+        """
+        rng = self.rng
+        kinds = ['const', 'inner', 'inner']
+        if self.complex_clauses and outer:
+            kinds = ['const', 'inner', 'mixed', 'mixed', 'outer', 'outer']
+        kind = rng.choice(kinds)
+        k = rng.randint(0, 10)
+
+        def col(rel):
+            return rng.choice(rel.table.columns).name
+
+        if kind == 'const':
+            # evaluated at all relations of the subquery
+            return str(k), set(inner), kind
+        if kind == 'outer':
+            o = rng.choice(outer)
+            return ('coalesce(%s, %d)' % (oref(o, col(o)), k),
+                    set(inner) | {o}, kind)
+        n = 1
+        if self.complex_clauses and len(inner) >= 2 and rng.random() < 0.4:
+            n = 2
+        rels = rng.sample(inner, n)
+        args = [iref(r, col(r)) for r in rels]
+        if kind == 'mixed':
+            o = rng.choice(outer)
+            args.append(oref(o, col(o)))
+            rels.append(o)
+        elif n == 1:
+            args.append(str(k))
+        return 'coalesce(%s)' % ', '.join(args), set(rels), kind
+
+    def add_values(self):
+        """
+        FROM-less LATERAL subqueries, LATERAL (SELECT expr AS v), joined to
+        subtrees on the nullable side of outer joins (by CROSS JOIN, or by
+        JOIN with a clause referencing v).  The planner pulls them up and
+        removes them, so that v is a PlaceHolderVar evaluated at the subtree
+        (and possibly referencing relations outside of it, but within the
+        lowest outer join, so that the subquery is pulled up).
+        """
+        rng = self.rng
+        cands = [n for item in self.items for n in self.nodes(item)
+                 if self.nulled(n, None)]
+        while cands and len(self.values) < 2 and \
+                rng.random() < self.p['phv']:
+            x = rng.choice(cands)
+            cands.remove(x)
+            v = Values('s%d' % (len(self.values) + 1))
+            parent = x.parent
+            join = Join('cross', x, v)
+            self.replace(x, parent, join)
+            self.values.append(v)
+
+            visible = self.visible_rels(v)
+            oj = self.lowest_outer_join(v)
+            if oj is not None:
+                within = self.rels_of(oj)
+                visible = [r for r in visible if r in within]
+            inner = self.rels_of(x)
+            outer = [r for r in visible if r not in inner]
+            scope = self.chain(v)
+
+            def vref(r, col, v=v, scope=scope):
+                if r not in v.refs:
+                    v.refs.append(r)
+                return self.ref(r, col, scope)
+
+            v.extra_expr, v.extra_rels, kind = self.phv_expr(inner, outer,
+                                                             vref, vref)
+            if kind in ('inner', 'mixed') and rng.random() < 0.5:
+                a = rng.choice(inner)
+                join.kind = 'inner'
+                self.nclauses += 1
+                self.begin_clause(a, a)
+                join.quals.append('%s = %s' % (
+                    self.ref(a, rng.choice(a.table.columns).name, scope),
+                    self.ref(v, 'v', scope)))
+                self.end_clause()
+
+    def choose_derived_extra(self):
+        """
+        Extra columns v of derived tables on the nullable side of outer joins
+        (see phv_expr), more often for LATERAL ones.  The column of a LATERAL
+        derived table may reference its anchor relations, and the derived
+        table is then sometimes correlated only through the column (no WHERE
+        clause).
+        """
+        rng = self.rng
+        for d in self.derived:
+            prob = self.p['phv']
+            if d.lateral:
+                prob = min(1.0, 2 * prob)
+            if not self.nulled(d, None) or rng.random() >= prob:
+                continue
+            scope = self.chain(d)
+
+            def iref(r, col, scope=scope + [d]):
+                return self.ref(r, col, scope)
+
+            def oref(r, col, d=d, scope=scope):
+                if r not in d.refs:
+                    d.refs.append(r)
+                return self.ref(r, col, scope)
+
+            d.extra_expr, d.extra_rels, kind = self.phv_expr(
+                self.rels_of(d.child), d.anchor if d.lateral else [], iref,
+                oref)
+            if kind in ('mixed', 'outer') and rng.random() < 0.5:
+                d.uncorrelated = True
+
+    def add_phv_clauses(self):
+        """
+        Join clauses (in WHERE) referencing the extra columns of subqueries on
+        the nullable side of outer joins, i.e. PlaceHolderVars.  A strict
+        reference to the column of a FROM-less subquery reduces the outer
+        join (the PlaceHolderVar is evaluated at a single relation, as far as
+        the outer join reduction is concerned), so it's wrapped in coalesce()
+        except occasionally.
+        """
+        rng = self.rng
+        for node in self.derived + self.values:
+            if node.extra_expr is None or rng.random() >= 0.3:
+                continue
+            if not self.complex_clauses and len(node.extra_rels) > 1:
+                continue
+            cands = [r for r in self.from_rels if r not in node.extra_rels]
+            if not cands:
+                continue
+            a = rng.choice(self.prefer_nonnullable(cands, None))
+            ref = self.merged_refs(self.refs([]), [(a, None)])
+            self.nclauses += 1
+            self.begin_clause(a, a)
+            x = ref(a, rng.choice(a.cols()).name)
+            y = self.ref(node, 'v', [])
+            if isinstance(node, Values) and \
+                    rng.random() >= self.p['nullable_ok']:
+                y = 'coalesce(%s, %d)' % (y, rng.randint(0, 10))
+            self.where.append('%s = %s' % (x, y))
+            self.end_clause()
 
     def connect_joins(self):
         """
@@ -1306,7 +1570,8 @@ class QueryGenerator:
         """
         Correlation of the LATERAL subqueries (the first one referencing the
         anchor relations).  The correlation of a LATERAL derived table goes
-        into its WHERE clause.
+        into its WHERE clause (there's none for a derived table correlated
+        only through its extra column).
         """
         rng = self.rng
         for rel in self.from_rels:
@@ -1317,7 +1582,7 @@ class QueryGenerator:
             def lref(r, col, rel=rel, scope=scope):
                 if r is rel:
                     return '%s.%s' % (rel.alias, col)
-                return self.ref(r, col, scope)
+                return self.outer_ref(r, col, scope)
 
             for i in range(1 if rng.random() < 0.7 else 2):
                 other = rng.choice(rel.anchor if i == 0 else rel.visible)
@@ -1327,7 +1592,7 @@ class QueryGenerator:
                                                   fourth, own=rel))
 
         for d in self.derived:
-            if not d.lateral:
+            if not d.lateral or d.uncorrelated:
                 continue
             scope = self.chain(d)
             inner = self.rels_of(d.child)
@@ -1437,19 +1702,34 @@ class QueryGenerator:
                 continue
             for _ in range(1 if rng.random() < 0.8 else 2):
                 if rel.kind == 'semi':
-                    col = rng.choice(rel.cols())
-                    x = '%s.%s' % (rel.alias, col.name)
-                    rel.block.quals.append(self.filter_clause(col, x))
+                    rel.block.quals.append(self.restriction(
+                        rel.cols(), lambda c, a=rel.alias: '%s.%s' % (a, c)))
                 elif rel.kind in ('wrapper', 'lateral') and rng.random() < 0.7:
-                    col = rng.choice(rel.table.columns)
-                    x = '%s.%s' % (rel.alias, col.name)
-                    rel.quals.append(self.filter_clause(col, x))
+                    rel.quals.append(self.restriction(
+                        rel.table.columns,
+                        lambda c, a=rel.alias: '%s.%s' % (a, c)))
                 else:
-                    col = rng.choice([c for c in rel.cols() if c.lo < c.hi] or
-                                     rel.table.columns)
                     host, scope = self.filter_place(rel)
-                    host.append(self.filter_clause(col, self.ref(rel, col.name,
-                                                                 scope)))
+                    host.append(self.restriction(
+                        [c for c in rel.cols() if c.lo < c.hi] or
+                        rel.table.columns,
+                        lambda c, rel=rel, scope=scope:
+                            self.ref(rel, c, scope)))
+
+    def restriction(self, cols, ref):
+        """
+        A restriction on a relation: on one of its columns (filter_clause), or
+        occasionally a comparison of two of them.  ref(column name) produces
+        the references.
+        """
+        rng = self.rng
+        if len(cols) >= 2 and rng.random() < 0.1:
+            self.nfilters += 1
+            a, b = rng.sample(cols, 2)
+            op = rng.choice(['=', '=', '<', '<>'])
+            return '%s %s %s' % (ref(a.name), op, ref(b.name))
+        col = rng.choice(cols)
+        return self.filter_clause(col, ref(col.name))
 
     def filter_place(self, rel):
         if self.rng.random() < self.p['nullable_ok']:
@@ -1495,19 +1775,26 @@ class QueryGenerator:
                 self.from_rels[bounds[i]:bounds[i + 1]]))
 
         self.wrap_derived()
-        self.choose_leaf_kinds()
         self.choose_lateral_derived()
+        self.choose_leaf_kinds()
+        self.add_values()
+        self.choose_derived_extra()
         self.connect_joins()
         self.connect_items()
         self.add_extra_clauses()
         self.add_lateral_clauses()
         self.add_semi_blocks()
         self.add_filters()
+        self.add_phv_clauses()
 
-        # reference a column of each relation, so that joins are not removed
+        # reference a column of each relation, so that joins are not removed,
+        # and the extra columns of subqueries under outer joins
         targets = []
         for rel in self.from_rels:
             targets.append(self.ref(rel, rng.choice(rel.cols()).name, []))
+        for node in self.derived + self.values:
+            if node.extra_expr is not None:
+                targets.append(self.ref(node, 'v', []))
 
         sql = 'SELECT %s\nFROM %s' % (
             ', '.join(targets),
@@ -1530,8 +1817,8 @@ class QueryGenerator:
             'right_joins': sum(1 for j in self.joins if j.kind == 'right'),
             'full_joins': sum(1 for j in self.joins if j.kind == 'full'),
             'cross_joins': sum(1 for j in self.joins if j.kind == 'cross'),
-            'lateral': len(lateral) + sum(1 for d in self.derived
-                                          if d.lateral),
+            'lateral': (len(lateral) + len(self.values) +
+                        sum(1 for d in self.derived if d.lateral)),
             'functions': sum(1 for r in self.from_rels
                              if r.kind == 'function'),
             'semi_joins': sum(1 for b in self.blocks
@@ -1599,20 +1886,58 @@ class QueryGenerator:
                 cols, t.name, a, where, tail, a)
         return '%s AS %s' % (t.name, a)
 
+    def from_items(self, node):
+        """
+        The FROM list of a derived table with the inner (and cross) joins at
+        the top of its join tree flattened (FROM a, b WHERE ...), and the
+        quals of the flattened joins (for WHERE).  Joins of FROM-less
+        subqueries are not flattened (the planner would not remove them from
+        a FROM list), nor are joins with sublinks (they'd be pulled up above
+        a different subtree).  None if there's no such join.
+        """
+        if not isinstance(node, Join) or \
+                node.kind not in ('inner', 'cross') or \
+                isinstance(node.right, Values) or \
+                any(isinstance(q, SemiBlock) for q in node.quals):
+            return None
+        items, quals = [], []
+        for child in (node.left, node.right):
+            sub = self.from_items(child)
+            if sub is None:
+                items.append(child)
+            else:
+                items.extend(sub[0])
+                quals.extend(sub[1])
+        return items, quals + node.quals
+
     def render_tree(self, node, indent):
         if isinstance(node, Leaf):
             return self.render_leaf(node.rel)
+        if isinstance(node, Values):
+            return 'LATERAL (SELECT %s AS v) AS %s' % (node.extra_expr,
+                                                       node.alias)
         pad = ' ' * (indent + 2)
         if isinstance(node, Derived):
             scope = self.chain(node) + [node]
             cols = ['%s AS %s_%s' % (self.ref(rel, col, scope), rel.alias, col)
                     for rel, col in node.exposed]
+            if node.extra_expr is not None:
+                cols.append('%s AS v' % node.extra_expr)
+            quals = node.quals
+            flat = self.from_items(node.child)
+            if flat is not None and self.rng.random() < 0.5:
+                items = [self.render_tree(item, indent + 4)
+                         for item in flat[0]]
+                sql_from = (',\n%s       ' % pad).join(items)
+                quals = flat[1] + quals
+            else:
+                sql_from = self.render_tree(node.child, indent + 4)
             sql = '%s(SELECT %s\n%s  FROM %s' % (
                 'LATERAL ' if node.lateral else '', ', '.join(cols), pad,
-                self.render_tree(node.child, indent + 4))
-            if node.quals:
+                sql_from)
+            if quals:
                 sql += '\n%s  WHERE %s' % (pad, ('\n%s    AND ' % pad).join(
-                    self.render_qual(q) for q in node.quals))
+                    self.render_qual(q) for q in quals))
             return sql + ') AS %s' % node.alias
         left = self.render_tree(node.left, indent)
         right = self.render_tree(node.right, indent + 2)

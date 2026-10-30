@@ -2050,6 +2050,12 @@ def plan_query(session, query, planner, watchdog):
     return res
 
 
+def skipped_plan():
+    """Result of the standard join search, skipped with --lindp-only."""
+    return {'status': 'skipped', 'cost': None, 'rows': None, 'ms': None,
+            'error': ''}
+
+
 def verify_query(session, query, watchdog):
     """
     Sizes of the join problems planned by LinDP++, from the DEBUG1 messages
@@ -2102,7 +2108,13 @@ class Summary:
                % (args.seed, args.relations, len(res), args.queries)]
         both = [(s, l) for s, l, _ in res
                 if s['status'] == 'ok' and l['status'] == 'ok']
-        out.append('  planned by both: %d' % len(both))
+        if args.lindp_only:
+            ms = [l['ms'] for _, l, _ in res if l['status'] == 'ok']
+            out.append('  planned by lindp: %d' % len(ms))
+            if ms:
+                out.append('  planning time: lindp %.1f ms' % sum(ms))
+        else:
+            out.append('  planned by both: %d' % len(both))
         if both:
             cheaper = sum(1 for s, l in both if l['cost'] < s['cost'])
             equal = sum(1 for s, l in both if l['cost'] == s['cost'])
@@ -2126,7 +2138,7 @@ class Summary:
             failures = {}
             for r in res:
                 status = r[i]['status']
-                if status != 'ok':
+                if status not in ('ok', 'skipped'):
                     failures[status] = failures.get(status, 0) + 1
             if failures:
                 out.append('  %s failures: %s' % (planner, ', '.join(
@@ -2215,6 +2227,8 @@ def write_sql_query(out, query):
 def progress_line(args, num, std, lin):
     parts = []
     for name, r in (('standard', std), ('lindp', lin)):
+        if r['status'] == 'skipped':
+            continue
         if r['status'] == 'ok':
             parts.append('%s %s (%.1f ms)' % (name, fmt(r['cost']), r['ms']))
         else:
@@ -2238,7 +2252,10 @@ def run_queries(args, session, schema, writer, output, sqlfile, summary):
         # alternate the order, so that neither planner benefits from caching
         res = {}
         for planner in (PLANNERS if num % 2 else PLANNERS[::-1]):
-            res[planner] = plan_query(session, query, planner, watchdog)
+            if planner == 'standard' and args.lindp_only:
+                res[planner] = skipped_plan()
+            else:
+                res[planner] = plan_query(session, query, planner, watchdog)
         std, lin = res['standard'], res['lindp']
 
         problems = ''
@@ -2423,6 +2440,10 @@ def parse_args(argv):
                    const='dense',
                    help='generate only dense joins, each relation joined to '
                    'many other relations (close to a clique)')
+    g.add_argument('--lindp-only', action='store_true',
+                   help='plan the queries only with LinDP++, skipping the '
+                   'standard join search (e.g. for join problems too large '
+                   'for it)')
     g.add_argument('--timeout', type=int_arg(0), default=60, metavar='SECS',
                    help='statement_timeout for planning a query, 0 disables '
                    'it (default: 60)')

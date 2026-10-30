@@ -55,6 +55,9 @@ Options:
                 generated)
     --dense     generate only dense joins, each relation joined to many other
                 relations (close to a clique)
+    --lindp-only
+                plan the queries only with LinDP++, skipping the standard join
+                search (e.g. for join problems too large for it)
     --timeout SECS
                 statement_timeout for planning a query (default: 60), 0
                 disables the timeout
@@ -202,8 +205,10 @@ is preloaded).
 
 Each query is planned by EXPLAIN (FORMAT JSON, SUMMARY ON) twice, with
 lindp.enabled off (the standard join search) and on (LinDP++), in alternating
-order.  The planning times are measured by the server, but they include
-planning of the whole query, not just the join search.
+order.  With --lindp-only, each query is planned only once, with LinDP++ (the
+standard_status column is "skipped", and the other standard_* columns and
+cost_ratio are empty).  The planning times are measured by the server, but
+they include planning of the whole query, not just the join search.
 
 With --verify, the queries planned successfully by LinDP++ are planned once
 more with client_min_messages = debug1, and the join_problems column lists
@@ -218,7 +223,7 @@ Results
 The CSV file has a row for each query, with the columns:
 
     seed, relations, query      the parameters, and query number
-    standard_status             ok, error, timeout, crash or hang
+    standard_status             ok, error, timeout, crash, hang or skipped
     standard_cost               total cost of the plan
     standard_rows               estimated number of rows
     standard_planning_ms        planning time (milliseconds)
@@ -263,6 +268,8 @@ not.
 The rows are written as the queries are planned.  A summary (number of
 queries where LinDP++ produced cheaper / equally expensive / more expensive
 plans, the cost ratios, planning times and failures) is printed at the end.
+With --lindp-only, the summary has just the number of queries planned by
+LinDP++, the planning time and the failures.
 
 With --sql, the SQL script creating the schema, with the settings and the
 queries, is written into a file (with --dry-run, without connecting to the
@@ -292,4 +299,6 @@ terminated (it terminates only once it checks for interrupts).
 The standard join search with geqo = off needs a lot of time and memory for
 large join problems (especially with cartesian products), so the timeout and
 the number of relations need to be set accordingly (e.g. no more than about
-14 - 16 relations on machines with a few GB of memory).
+14 - 16 relations on machines with a few GB of memory).  With --lindp-only,
+the standard join search is skipped, so that LinDP++ can be tested with
+larger join problems.

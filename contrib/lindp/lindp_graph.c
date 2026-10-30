@@ -605,6 +605,13 @@ lindp_collect_special_joins(LinDPGraph *g)
 	 * joins) referenced laterally, and ignore references to rels outside this
 	 * join search.  The outer joins the placeholder is evaluated at are
 	 * mapped to the nodes of their minimal inputs (see above).
+	 *
+	 * If none of the referenced rels is in this join search (e.g. if the rels
+	 * of a LATERAL subquery are planned separately, because of
+	 * join_collapse_limit or from_collapse_limit), the join of the nodes is
+	 * parameterized by them as a whole, so the nodes can be joined in any
+	 * order.  A rigid set is not needed then, and could force a crossproduct
+	 * (see the lindp_lateral_phv_outside_search test).
 	 */
 	if (g->root->hasLateralRTEs)
 	{

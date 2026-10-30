@@ -1845,7 +1845,7 @@ class QueryGenerator:
         from_sql = '%s AS %s' % (first.table.name, first.alias)
         if len(block.rels) == 2:
             second = block.rels[1]
-            from_sql += ' JOIN %s AS %s ON %s' % (
+            from_sql += ' JOIN %s AS %s ON (%s)' % (
                 second.table.name, second.alias, block.join_qual)
         where = ''
         if block.quals:
@@ -1945,8 +1945,8 @@ class QueryGenerator:
             right = '(%s)' % right
         sql = '%s\n%s%s %s' % (left, pad, JOIN_KEYWORDS[node.kind], right)
         if node.kind != 'cross':
-            sql += ' ON %s' % (' AND '.join(self.render_qual(q)
-                                            for q in node.quals) or 'true')
+            sql += ' ON (%s)' % (' AND '.join(self.render_qual(q)
+                                              for q in node.quals) or 'true')
         return sql
 
 

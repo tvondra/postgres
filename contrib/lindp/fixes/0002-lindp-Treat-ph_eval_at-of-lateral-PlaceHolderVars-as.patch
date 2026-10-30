@@ -1,0 +1,642 @@
+From b2d7b50f8b623feee03bc3c656e95b66d2704e70 Mon Sep 17 00:00:00 2001
+From: tvondra-ms <tvondra-ms@users.noreply.github.com>
+Date: Thu, 29 Oct 2026 20:05:18 -0400
+Subject: [PATCH 2/3] lindp: Treat ph_eval_at of lateral PlaceHolderVars as
+ rigid sets
+
+When a pulled-up LATERAL subquery on the nullable side of an outer join
+produces a PlaceHolderVar with ph_eval_at spanning multiple relations (e.g.,
+{s4, r8, r9}) and ph_lateral = {r2}, one member of ph_eval_at (s4) may also
+have its own direct lateral reference to r2 while the remaining members (r8,
+r9) reference r2 only indirectly through the PlaceHolderVar.
+
+Because s4 has r2 in its direct_lateral_relids, join_is_legal({r2}, {s4})
+returns true.  If ph_eval_at is not treated as a rigid set, s4's direct
+lateral dependency {r2} -> {s4} is not lifted to {s4, r8, r9}, and the edge
+{r2} - {s4} is not closed to include {r8, r9}.  In goo_dp() (or IKKBZ),
+goo() can then greedily join {r2, s4} into T1 = {r2, s4} before {s4, r8, r9}
+has been assembled, and join {r8, r9} into T2 = {r8, r9}.  At that point T2
+is still a proper subset of ph_eval_at and lacks r2 in its
+direct_lateral_relids, while s4 has already been merged with r2 in T1, so
+join_is_legal(T1, T2) rejects the join and goo_force_join() fails with
+"GOO found no valid join for 2 join trees".
+
+Fix by including the evaluation sets (ph_eval_at) of join-level
+PlaceHolderVars that have lateral references (ph_lateral) in
+lindp_collect_special_joins() so they are extended and added to g->rigid.
+Every edge crossing ph_eval_at is then closed to include the whole rigid
+set, and any direct lateral references of members of ph_eval_at to nodes
+outside it are lifted to the rigid set.
+---
+ contrib/lindp/Makefile                        |   3 +-
+ contrib/lindp/REVIEW.md                       |   7 +-
+ .../lindp_fail_goo_indirect_lateral.out       | 295 ++++++++++++++++++
+ contrib/lindp/lindp_graph.c                   |  35 +++
+ contrib/lindp/meson.build                     |   1 +
+ .../sql/lindp_fail_goo_indirect_lateral.sql   | 195 ++++++++++++
+ 6 files changed, 532 insertions(+), 4 deletions(-)
+ create mode 100644 contrib/lindp/expected/lindp_fail_goo_indirect_lateral.out
+ create mode 100644 contrib/lindp/sql/lindp_fail_goo_indirect_lateral.sql
+
+diff --git a/contrib/lindp/Makefile b/contrib/lindp/Makefile
+index 4839de8a8cf..5b5c0b79c6e 100644
+--- a/contrib/lindp/Makefile
++++ b/contrib/lindp/Makefile
+@@ -45,7 +45,8 @@ REGRESS = \
+ 	lindp3_linearization_fail \
+ 	subplan_targetlist_failure \
+ 	syn_min_righthand_outer_joins \
+-	lindp_fail_indirect_lateral_phv
++	lindp_fail_indirect_lateral_phv \
++	lindp_fail_goo_indirect_lateral
+ 
+ ifdef USE_PGXS
+ PG_CONFIG = pg_config
+diff --git a/contrib/lindp/REVIEW.md b/contrib/lindp/REVIEW.md
+index 24519ed55c2..12e100ef08d 100644
+--- a/contrib/lindp/REVIEW.md
++++ b/contrib/lindp/REVIEW.md
+@@ -303,9 +303,10 @@ hyperedge semantics:
+ The extension therefore adds two mechanisms:
+ 
+ - **Rigid sets** (`lindp_collect_special_joins`).
+-  - A rigid set is the min_righthand of a special join, extended to a set
+-    that can be joined as a unit (three rules, described in the function's
+-    comment).
++  - A rigid set is the min_righthand of a special join (or the `ph_eval_at`
++    set of a join-level `PlaceHolderVar` with lateral references), extended
++    to a set that can be joined as a unit (three rules, described in the
++    function's comment).
+   - Every edge crossing a rigid set is extended to include the whole set
+     (`lindp_close_rigid_sets`). IKKBZ then treats the set as a group, so the
+     linearization keeps it contiguous.
+diff --git a/contrib/lindp/expected/lindp_fail_goo_indirect_lateral.out b/contrib/lindp/expected/lindp_fail_goo_indirect_lateral.out
+new file mode 100644
+index 00000000000..6dee1983b75
+--- /dev/null
++++ b/contrib/lindp/expected/lindp_fail_goo_indirect_lateral.out
+@@ -0,0 +1,295 @@
++-- ===========================================================================
++-- Queries where GOO / iterative DP (goo_dp in lindp_idp.c, used when the
++-- number of relations exceeds lindp.max_relations) fails to find any legal
++-- join tree, while both standard_join_search() and GEQO find valid plans.
++--
++-- Two distinct failure modes in GOO-DP are demonstrated below:
++--
++-- 1. Failure inside goo() / goo_force_join() itself:
++--      ERROR:  LinDP++: GOO found no valid join for 2 join trees
++--    When a pulled-up LATERAL subquery s3 over {s4, r8, r9} on the nullable
++--    side of an outer join outputs a non-strict expression coalesce(r2.y, 6),
++--    PostgreSQL wraps it in a PlaceHolderVar with ph_eval_at = {s4, r8, r9}
++--    and ph_lateral = {r2}.  If one member of ph_eval_at (s4) also has a
++--    direct lateral reference to r2 while the other members (r8, r9) only
++--    reference r2 indirectly through the PHV, join_is_legal({r2}, {s4}) is
++--    true.  The greedy GOO step joins {r2, s4} into a single tree T1 before
++--    {s4, r8, r9} has been assembled, and joins {r8, r9} into T2.  From that
++--    state, T2 = {r8, r9} is still a proper subset of ph_eval_at = {s4, r8, r9}
++--    and cannot acquire direct_lateral_relids = {r2} without s4, while s4 is
++--    already merged with r2 in T1.  join_is_legal(T1, T2) rejects the final
++--    join ("only indirect refs"), leaving goo_force_join() stuck with 2 trees.
++--
++-- 2. Failure during the IDP refinement phase (goo_dp_optimize -> lindp_search):
++--      ERROR:  LinDP++: no valid join tree for linearization 2 0 1
++--    When none of the members of ph_eval_at has a direct lateral reference to
++--    the outer relation, goo_force_join() manages to join {goo_b, goo_c} first
++--    during the greedy phase, but the subsequent IDP refinement step invokes
++--    lindp_search() on the 3-relation subtree {goo_a, goo_b, goo_c}, which
++--    fails because lindp_close_nodes() closes {goo_b} - {goo_c} to include
++--    goo_a.
++-- ===========================================================================
++LOAD 'lindp';
++DROP TABLE IF EXISTS goo_x, goo_a, goo_b, goo_c CASCADE;
++NOTICE:  table "goo_x" does not exist, skipping
++NOTICE:  table "goo_a" does not exist, skipping
++NOTICE:  table "goo_b" does not exist, skipping
++NOTICE:  table "goo_c" does not exist, skipping
++CREATE TABLE goo_x (id int, x int, y int);
++CREATE TABLE goo_a (id int, x int, y int);
++CREATE TABLE goo_b (id int, x int, y int);
++CREATE TABLE goo_c (id int, x int, y int);
++INSERT INTO goo_x SELECT g, g % 10, g % 7 FROM generate_series(1, 50)  g;
++INSERT INTO goo_a SELECT g, g % 10, g % 7 FROM generate_series(1, 50)  g;
++INSERT INTO goo_b SELECT g, g % 10, g % 7 FROM generate_series(1, 100) g;
++INSERT INTO goo_c SELECT g, g % 10, g % 7 FROM generate_series(1, 100) g;
++ANALYZE goo_x, goo_a, goo_b, goo_c;
++SET join_collapse_limit = 100;
++SET from_collapse_limit = 100;
++SET max_parallel_workers_per_gather = 0;
++-- ---------------------------------------------------------------------------
++-- Positive controls: standard_join_search() and GEQO both succeed on both
++-- queries.
++-- ---------------------------------------------------------------------------
++SET lindp.enabled = off;
++SET geqo = off;
++-- Query 1 (greedy trap in goo()): standard search succeeds
++EXPLAIN (COSTS OFF)
++SELECT goo_x.id, s3.v1
++FROM goo_x
++FULL JOIN (
++	goo_a r2
++	CROSS JOIN LATERAL (
++		SELECT r8.id AS v0, coalesce(r2.y, 6) AS v1
++		FROM (SELECT coalesce(r2.id, 3) AS v0 FROM goo_b OFFSET 0) s4,
++		     goo_b r8,
++		     goo_c r9
++		WHERE r9.y = r2.y AND r9.x = r9.id
++	) s3
++) ON goo_x.x = r2.id AND goo_x.id = s3.v0;
++                         QUERY PLAN                          
++-------------------------------------------------------------
++ Hash Full Join
++   Hash Cond: ((r2.id = goo_x.x) AND (r8.id = goo_x.id))
++   ->  Nested Loop
++         ->  Seq Scan on goo_a r2
++         ->  Nested Loop
++               ->  Nested Loop
++                     ->  Seq Scan on goo_c r9
++                           Filter: ((x = id) AND (r2.y = y))
++                     ->  Seq Scan on goo_b
++               ->  Materialize
++                     ->  Seq Scan on goo_b r8
++   ->  Hash
++         ->  Seq Scan on goo_x
++(13 rows)
++
++-- Query 2 (IDP refinement failure in goo_dp()): standard search succeeds
++EXPLAIN (COSTS OFF)
++SELECT goo_x.id, ss.v
++FROM goo_x
++LEFT JOIN
++	(goo_a CROSS JOIN LATERAL
++		(SELECT coalesce(goo_b.x, goo_c.y, goo_a.x) AS v
++		 FROM goo_b JOIN goo_c ON goo_b.id = goo_c.id) ss)
++ON goo_x.id = goo_a.id;
++                   QUERY PLAN                   
++------------------------------------------------
++ Hash Right Join
++   Hash Cond: (goo_a.id = goo_x.id)
++   ->  Nested Loop
++         ->  Seq Scan on goo_a
++         ->  Hash Join
++               Hash Cond: (goo_b.id = goo_c.id)
++               ->  Seq Scan on goo_b
++               ->  Hash
++                     ->  Seq Scan on goo_c
++   ->  Hash
++         ->  Seq Scan on goo_x
++(11 rows)
++
++SET geqo = on;
++SET geqo_threshold = 2;
++SET geqo_seed = 0.5;
++-- Query 1: GEQO succeeds
++EXPLAIN (COSTS OFF)
++SELECT goo_x.id, s3.v1
++FROM goo_x
++FULL JOIN (
++	goo_a r2
++	CROSS JOIN LATERAL (
++		SELECT r8.id AS v0, coalesce(r2.y, 6) AS v1
++		FROM (SELECT coalesce(r2.id, 3) AS v0 FROM goo_b OFFSET 0) s4,
++		     goo_b r8,
++		     goo_c r9
++		WHERE r9.y = r2.y AND r9.x = r9.id
++	) s3
++) ON goo_x.x = r2.id AND goo_x.id = s3.v0;
++                         QUERY PLAN                          
++-------------------------------------------------------------
++ Hash Full Join
++   Hash Cond: ((r2.id = goo_x.x) AND (r8.id = goo_x.id))
++   ->  Nested Loop
++         ->  Seq Scan on goo_a r2
++         ->  Nested Loop
++               ->  Nested Loop
++                     ->  Seq Scan on goo_c r9
++                           Filter: ((x = id) AND (r2.y = y))
++                     ->  Seq Scan on goo_b r8
++               ->  Materialize
++                     ->  Subquery Scan on s4
++                           ->  Seq Scan on goo_b
++   ->  Hash
++         ->  Seq Scan on goo_x
++(14 rows)
++
++-- Query 2: GEQO succeeds
++EXPLAIN (COSTS OFF)
++SELECT goo_x.id, ss.v
++FROM goo_x
++LEFT JOIN
++	(goo_a CROSS JOIN LATERAL
++		(SELECT coalesce(goo_b.x, goo_c.y, goo_a.x) AS v
++		 FROM goo_b JOIN goo_c ON goo_b.id = goo_c.id) ss)
++ON goo_x.id = goo_a.id;
++                   QUERY PLAN                   
++------------------------------------------------
++ Hash Right Join
++   Hash Cond: (goo_a.id = goo_x.id)
++   ->  Nested Loop
++         ->  Seq Scan on goo_a
++         ->  Hash Join
++               Hash Cond: (goo_c.id = goo_b.id)
++               ->  Seq Scan on goo_c
++               ->  Hash
++                     ->  Seq Scan on goo_b
++   ->  Hash
++         ->  Seq Scan on goo_x
++(11 rows)
++
++-- ---------------------------------------------------------------------------
++-- Queries under GOO-DP (nrels = 4 > lindp.max_relations = 3)
++-- ---------------------------------------------------------------------------
++RESET geqo_seed;
++SET geqo = off;
++SET geqo_threshold = 12;
++SET lindp.enabled = on;
++SET lindp.min_relations = 2;
++SET lindp.max_relations = 3;
++SET lindp.idp = on;
++-- Query 1:
++EXPLAIN (COSTS OFF)
++SELECT goo_x.id, s3.v1
++FROM goo_x
++FULL JOIN (
++	goo_a r2
++	CROSS JOIN LATERAL (
++		SELECT r8.id AS v0, coalesce(r2.y, 6) AS v1
++		FROM (SELECT coalesce(r2.id, 3) AS v0 FROM goo_b OFFSET 0) s4,
++		     goo_b r8,
++		     goo_c r9
++		WHERE r9.y = r2.y AND r9.x = r9.id
++	) s3
++) ON goo_x.x = r2.id AND goo_x.id = s3.v0;
++                            QUERY PLAN                             
++-------------------------------------------------------------------
++ Hash Full Join
++   Hash Cond: ((r2.id = goo_x.x) AND (r8.id = goo_x.id))
++   ->  Nested Loop
++         ->  Seq Scan on goo_a r2
++         ->  Nested Loop
++               ->  Seq Scan on goo_b
++               ->  Materialize
++                     ->  Nested Loop
++                           ->  Seq Scan on goo_c r9
++                                 Filter: ((x = id) AND (r2.y = y))
++                           ->  Seq Scan on goo_b r8
++   ->  Hash
++         ->  Seq Scan on goo_x
++(13 rows)
++
++SELECT count(*), count(goo_x.id), count(s3.v1), sum(s3.v1)
++FROM goo_x
++FULL JOIN (
++	goo_a r2
++	CROSS JOIN LATERAL (
++		SELECT r8.id AS v0, coalesce(r2.y, 6) AS v1
++		FROM (SELECT coalesce(r2.id, 3) AS v0 FROM goo_b OFFSET 0) s4,
++		     goo_b r8,
++		     goo_c r9
++		WHERE r9.y = r2.y AND r9.x = r9.id
++	) s3
++) ON goo_x.x = r2.id AND goo_x.id = s3.v0;
++ count  | count | count  |   sum   
++--------+-------+--------+---------
++ 650005 |  6505 | 650000 | 1700000
++(1 row)
++
++-- Query 2:
++EXPLAIN (COSTS OFF)
++SELECT goo_x.id, ss.v
++FROM goo_x
++LEFT JOIN
++	(goo_a CROSS JOIN LATERAL
++		(SELECT coalesce(goo_b.x, goo_c.y, goo_a.x) AS v
++		 FROM goo_b JOIN goo_c ON goo_b.id = goo_c.id) ss)
++ON goo_x.id = goo_a.id;
++                   QUERY PLAN                   
++------------------------------------------------
++ Hash Right Join
++   Hash Cond: (goo_a.id = goo_x.id)
++   ->  Nested Loop
++         ->  Seq Scan on goo_a
++         ->  Hash Join
++               Hash Cond: (goo_b.id = goo_c.id)
++               ->  Seq Scan on goo_b
++               ->  Hash
++                     ->  Seq Scan on goo_c
++   ->  Hash
++         ->  Seq Scan on goo_x
++(11 rows)
++
++SELECT count(*), count(ss.v), sum(ss.v)
++FROM goo_x
++LEFT JOIN
++	(goo_a CROSS JOIN LATERAL
++		(SELECT coalesce(goo_b.x, goo_c.y, goo_a.x) AS v
++		 FROM goo_b JOIN goo_c ON goo_b.id = goo_c.id) ss)
++ON goo_x.id = goo_a.id;
++ count | count |  sum  
++-------+-------+-------
++  5000 |  5000 | 22500
++(1 row)
++
++-- Verify results match standard join search
++SET lindp.enabled = off;
++SELECT count(*), count(goo_x.id), count(s3.v1), sum(s3.v1)
++FROM goo_x
++FULL JOIN (
++	goo_a r2
++	CROSS JOIN LATERAL (
++		SELECT r8.id AS v0, coalesce(r2.y, 6) AS v1
++		FROM (SELECT coalesce(r2.id, 3) AS v0 FROM goo_b OFFSET 0) s4,
++		     goo_b r8,
++		     goo_c r9
++		WHERE r9.y = r2.y AND r9.x = r9.id
++	) s3
++) ON goo_x.x = r2.id AND goo_x.id = s3.v0;
++ count  | count | count  |   sum   
++--------+-------+--------+---------
++ 650005 |  6505 | 650000 | 1700000
++(1 row)
++
++SELECT count(*), count(ss.v), sum(ss.v)
++FROM goo_x
++LEFT JOIN
++	(goo_a CROSS JOIN LATERAL
++		(SELECT coalesce(goo_b.x, goo_c.y, goo_a.x) AS v
++		 FROM goo_b JOIN goo_c ON goo_b.id = goo_c.id) ss)
++ON goo_x.id = goo_a.id;
++ count | count |  sum  
++-------+-------+-------
++  5000 |  5000 | 22500
++(1 row)
++
++DROP TABLE goo_x, goo_a, goo_b, goo_c CASCADE;
+diff --git a/contrib/lindp/lindp_graph.c b/contrib/lindp/lindp_graph.c
+index 63b3e44bedf..9d76f8639fd 100644
+--- a/contrib/lindp/lindp_graph.c
++++ b/contrib/lindp/lindp_graph.c
+@@ -368,6 +368,15 @@ lindp_join_plus_rhs(List *special, Bitmapset *nodes)
+  * performed special join may include more than the min_righthand.  We never
+  * extend the min_righthand to overlap the min_lefthand, though.
+  *
++ * The evaluation set (ph_eval_at) of a join-level PlaceHolderVar that has
++ * lateral references (ph_lateral) is also treated as a rigid set:
++ * join_is_legal() rejects joining any proper subset of ph_eval_at to
++ * ph_lateral if the lateral dependency is only indirect, and rejects joining
++ * a proper subset that also has a direct lateral reference to ph_lateral with
++ * the remaining members of ph_eval_at afterwards.  Treating ph_eval_at as a
++ * rigid set ensures all of ph_eval_at is joined before any member is joined
++ * to ph_lateral.
++ *
+  * The rigid sets are sorted by size, so that nested sets are processed
+  * first.
+  */
+@@ -409,6 +418,32 @@ lindp_collect_special_joins(LinDPGraph *g)
+ 			g->special = lappend(g->special, sj);
+ 	}
+ 
++	foreach(lc, g->root->placeholder_list)
++	{
++		PlaceHolderInfo *phinfo = (PlaceHolderInfo *) lfirst(lc);
++		LinDPSpecialJoin *sj;
++		Bitmapset  *lhs;
++		Bitmapset  *rhs;
++		bool		complete = true;
++
++		if (bms_is_empty(phinfo->ph_lateral))
++			continue;
++
++		lhs = lindp_relids_to_nodes(g, phinfo->ph_lateral, NULL);
++		rhs = lindp_relids_to_nodes(g, phinfo->ph_eval_at, &complete);
++
++		if (!complete || bms_num_members(rhs) <= 1)
++			continue;
++
++		sj = palloc_object(LinDPSpecialJoin);
++		sj->jointype = JOIN_INNER;
++		sj->lateral = true;
++		sj->lhs = bms_del_members(lhs, rhs);
++		sj->rhs = rhs;
++
++		all = lappend(all, sj);
++	}
++
+ 	/* extend the right-hand sides to sets that can be joined as a unit */
+ 	do
+ 	{
+diff --git a/contrib/lindp/meson.build b/contrib/lindp/meson.build
+index 0be85cffaf8..ffc4a4dc3df 100644
+--- a/contrib/lindp/meson.build
++++ b/contrib/lindp/meson.build
+@@ -60,6 +60,7 @@ tests += {
+       'subplan_targetlist_failure',
+       'syn_min_righthand_outer_joins',
+       'lindp_fail_indirect_lateral_phv',
++      'lindp_fail_goo_indirect_lateral',
+     ],
+   },
+ }
+diff --git a/contrib/lindp/sql/lindp_fail_goo_indirect_lateral.sql b/contrib/lindp/sql/lindp_fail_goo_indirect_lateral.sql
+new file mode 100644
+index 00000000000..775d4c5bc99
+--- /dev/null
++++ b/contrib/lindp/sql/lindp_fail_goo_indirect_lateral.sql
+@@ -0,0 +1,195 @@
++-- ===========================================================================
++-- Queries where GOO / iterative DP (goo_dp in lindp_idp.c, used when the
++-- number of relations exceeds lindp.max_relations) fails to find any legal
++-- join tree, while both standard_join_search() and GEQO find valid plans.
++--
++-- Two distinct failure modes in GOO-DP are demonstrated below:
++--
++-- 1. Failure inside goo() / goo_force_join() itself:
++--      ERROR:  LinDP++: GOO found no valid join for 2 join trees
++--    When a pulled-up LATERAL subquery s3 over {s4, r8, r9} on the nullable
++--    side of an outer join outputs a non-strict expression coalesce(r2.y, 6),
++--    PostgreSQL wraps it in a PlaceHolderVar with ph_eval_at = {s4, r8, r9}
++--    and ph_lateral = {r2}.  If one member of ph_eval_at (s4) also has a
++--    direct lateral reference to r2 while the other members (r8, r9) only
++--    reference r2 indirectly through the PHV, join_is_legal({r2}, {s4}) is
++--    true.  The greedy GOO step joins {r2, s4} into a single tree T1 before
++--    {s4, r8, r9} has been assembled, and joins {r8, r9} into T2.  From that
++--    state, T2 = {r8, r9} is still a proper subset of ph_eval_at = {s4, r8, r9}
++--    and cannot acquire direct_lateral_relids = {r2} without s4, while s4 is
++--    already merged with r2 in T1.  join_is_legal(T1, T2) rejects the final
++--    join ("only indirect refs"), leaving goo_force_join() stuck with 2 trees.
++--
++-- 2. Failure during the IDP refinement phase (goo_dp_optimize -> lindp_search):
++--      ERROR:  LinDP++: no valid join tree for linearization 2 0 1
++--    When none of the members of ph_eval_at has a direct lateral reference to
++--    the outer relation, goo_force_join() manages to join {goo_b, goo_c} first
++--    during the greedy phase, but the subsequent IDP refinement step invokes
++--    lindp_search() on the 3-relation subtree {goo_a, goo_b, goo_c}, which
++--    fails because lindp_close_nodes() closes {goo_b} - {goo_c} to include
++--    goo_a.
++-- ===========================================================================
++
++LOAD 'lindp';
++
++DROP TABLE IF EXISTS goo_x, goo_a, goo_b, goo_c CASCADE;
++
++CREATE TABLE goo_x (id int, x int, y int);
++CREATE TABLE goo_a (id int, x int, y int);
++CREATE TABLE goo_b (id int, x int, y int);
++CREATE TABLE goo_c (id int, x int, y int);
++
++INSERT INTO goo_x SELECT g, g % 10, g % 7 FROM generate_series(1, 50)  g;
++INSERT INTO goo_a SELECT g, g % 10, g % 7 FROM generate_series(1, 50)  g;
++INSERT INTO goo_b SELECT g, g % 10, g % 7 FROM generate_series(1, 100) g;
++INSERT INTO goo_c SELECT g, g % 10, g % 7 FROM generate_series(1, 100) g;
++
++ANALYZE goo_x, goo_a, goo_b, goo_c;
++
++SET join_collapse_limit = 100;
++SET from_collapse_limit = 100;
++SET max_parallel_workers_per_gather = 0;
++
++-- ---------------------------------------------------------------------------
++-- Positive controls: standard_join_search() and GEQO both succeed on both
++-- queries.
++-- ---------------------------------------------------------------------------
++SET lindp.enabled = off;
++SET geqo = off;
++
++-- Query 1 (greedy trap in goo()): standard search succeeds
++EXPLAIN (COSTS OFF)
++SELECT goo_x.id, s3.v1
++FROM goo_x
++FULL JOIN (
++	goo_a r2
++	CROSS JOIN LATERAL (
++		SELECT r8.id AS v0, coalesce(r2.y, 6) AS v1
++		FROM (SELECT coalesce(r2.id, 3) AS v0 FROM goo_b OFFSET 0) s4,
++		     goo_b r8,
++		     goo_c r9
++		WHERE r9.y = r2.y AND r9.x = r9.id
++	) s3
++) ON goo_x.x = r2.id AND goo_x.id = s3.v0;
++
++-- Query 2 (IDP refinement failure in goo_dp()): standard search succeeds
++EXPLAIN (COSTS OFF)
++SELECT goo_x.id, ss.v
++FROM goo_x
++LEFT JOIN
++	(goo_a CROSS JOIN LATERAL
++		(SELECT coalesce(goo_b.x, goo_c.y, goo_a.x) AS v
++		 FROM goo_b JOIN goo_c ON goo_b.id = goo_c.id) ss)
++ON goo_x.id = goo_a.id;
++
++SET geqo = on;
++SET geqo_threshold = 2;
++SET geqo_seed = 0.5;
++
++-- Query 1: GEQO succeeds
++EXPLAIN (COSTS OFF)
++SELECT goo_x.id, s3.v1
++FROM goo_x
++FULL JOIN (
++	goo_a r2
++	CROSS JOIN LATERAL (
++		SELECT r8.id AS v0, coalesce(r2.y, 6) AS v1
++		FROM (SELECT coalesce(r2.id, 3) AS v0 FROM goo_b OFFSET 0) s4,
++		     goo_b r8,
++		     goo_c r9
++		WHERE r9.y = r2.y AND r9.x = r9.id
++	) s3
++) ON goo_x.x = r2.id AND goo_x.id = s3.v0;
++
++-- Query 2: GEQO succeeds
++EXPLAIN (COSTS OFF)
++SELECT goo_x.id, ss.v
++FROM goo_x
++LEFT JOIN
++	(goo_a CROSS JOIN LATERAL
++		(SELECT coalesce(goo_b.x, goo_c.y, goo_a.x) AS v
++		 FROM goo_b JOIN goo_c ON goo_b.id = goo_c.id) ss)
++ON goo_x.id = goo_a.id;
++
++-- ---------------------------------------------------------------------------
++-- Queries under GOO-DP (nrels = 4 > lindp.max_relations = 3)
++-- ---------------------------------------------------------------------------
++RESET geqo_seed;
++SET geqo = off;
++SET geqo_threshold = 12;
++SET lindp.enabled = on;
++SET lindp.min_relations = 2;
++SET lindp.max_relations = 3;
++SET lindp.idp = on;
++
++-- Query 1:
++EXPLAIN (COSTS OFF)
++SELECT goo_x.id, s3.v1
++FROM goo_x
++FULL JOIN (
++	goo_a r2
++	CROSS JOIN LATERAL (
++		SELECT r8.id AS v0, coalesce(r2.y, 6) AS v1
++		FROM (SELECT coalesce(r2.id, 3) AS v0 FROM goo_b OFFSET 0) s4,
++		     goo_b r8,
++		     goo_c r9
++		WHERE r9.y = r2.y AND r9.x = r9.id
++	) s3
++) ON goo_x.x = r2.id AND goo_x.id = s3.v0;
++
++SELECT count(*), count(goo_x.id), count(s3.v1), sum(s3.v1)
++FROM goo_x
++FULL JOIN (
++	goo_a r2
++	CROSS JOIN LATERAL (
++		SELECT r8.id AS v0, coalesce(r2.y, 6) AS v1
++		FROM (SELECT coalesce(r2.id, 3) AS v0 FROM goo_b OFFSET 0) s4,
++		     goo_b r8,
++		     goo_c r9
++		WHERE r9.y = r2.y AND r9.x = r9.id
++	) s3
++) ON goo_x.x = r2.id AND goo_x.id = s3.v0;
++
++-- Query 2:
++EXPLAIN (COSTS OFF)
++SELECT goo_x.id, ss.v
++FROM goo_x
++LEFT JOIN
++	(goo_a CROSS JOIN LATERAL
++		(SELECT coalesce(goo_b.x, goo_c.y, goo_a.x) AS v
++		 FROM goo_b JOIN goo_c ON goo_b.id = goo_c.id) ss)
++ON goo_x.id = goo_a.id;
++
++SELECT count(*), count(ss.v), sum(ss.v)
++FROM goo_x
++LEFT JOIN
++	(goo_a CROSS JOIN LATERAL
++		(SELECT coalesce(goo_b.x, goo_c.y, goo_a.x) AS v
++		 FROM goo_b JOIN goo_c ON goo_b.id = goo_c.id) ss)
++ON goo_x.id = goo_a.id;
++
++-- Verify results match standard join search
++SET lindp.enabled = off;
++
++SELECT count(*), count(goo_x.id), count(s3.v1), sum(s3.v1)
++FROM goo_x
++FULL JOIN (
++	goo_a r2
++	CROSS JOIN LATERAL (
++		SELECT r8.id AS v0, coalesce(r2.y, 6) AS v1
++		FROM (SELECT coalesce(r2.id, 3) AS v0 FROM goo_b OFFSET 0) s4,
++		     goo_b r8,
++		     goo_c r9
++		WHERE r9.y = r2.y AND r9.x = r9.id
++	) s3
++) ON goo_x.x = r2.id AND goo_x.id = s3.v0;
++
++SELECT count(*), count(ss.v), sum(ss.v)
++FROM goo_x
++LEFT JOIN
++	(goo_a CROSS JOIN LATERAL
++		(SELECT coalesce(goo_b.x, goo_c.y, goo_a.x) AS v
++		 FROM goo_b JOIN goo_c ON goo_b.id = goo_c.id) ss)
++ON goo_x.id = goo_a.id;
++
++DROP TABLE goo_x, goo_a, goo_b, goo_c CASCADE;
+-- 
+2.47.3
+

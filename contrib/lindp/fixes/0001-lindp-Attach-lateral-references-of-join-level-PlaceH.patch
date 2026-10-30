@@ -1,0 +1,1095 @@
+From 732b7819c82acf1cb0225aa0039a441eabf6a146 Mon Sep 17 00:00:00 2001
+From: tvondra-ms <tvondra-ms@users.noreply.github.com>
+Date: Thu, 29 Oct 2026 20:02:59 -0400
+Subject: [PATCH 1/3] lindp: Attach lateral references of join-level
+ PlaceHolderVars to ph_eval_at
+
+When a pulled-up LATERAL subquery on the nullable side of an outer join
+evaluates a non-strict expression that references multiple relations inside
+the subquery ({b, c}) together with an outer relation ({a}), PostgreSQL
+wraps that expression in a PlaceHolderVar with ph_eval_at = {b, c} and
+ph_lateral = {a}.
+
+In create_lateral_join_info(), PostgreSQL adds ph_lateral to each member
+baserel's lateral_relids, while leaving direct_lateral_relids without it.
+add_placeholders_to_joinrel() only adds ph_lateral to a join relation's
+direct_lateral_relids once all of ph_eval_at has been joined, and
+join_is_legal() rejects joining any proper subset of ph_eval_at to
+ph_lateral when the lateral dependency is only indirect.
+
+Previously, lindp_collect_lateral_joins() built per-node dependent joins
+from rel->lateral_relids starting at unit = {i}, and
+lindp_add_lateral_edges() added per-node lateral edges (rel->lateral_relids,
+{i}).  When an enclosing rigid set also contained ph_lateral (e.g., phv_x
+LEFT JOIN (phv_a CROSS JOIN LATERAL (phv_b JOIN phv_c))) or when ph_eval_at
+was not itself a rigid set, this recorded per-node dependent joins {a} -> {b}
+and {a} -> {c}.  lindp_close_nodes() then extended any edge inside
+ph_eval_at (such as {b} - {c}) to include {a} ({a, b} - {c}), leaving no
+edge connecting {b} and {c} without {a} and causing linearized_dp() to fail
+with "no valid join tree for linearization".
+
+Fix by building node-level dependent joins from direct_lateral_relids
+(closed transitively across nodes), while attaching the lateral references
+of join-level PlaceHolderVars (bms_num_members(ph_eval_at) > 1) to
+ph_eval_at as a whole via lindp_add_lateral_unit(), and adding lateral
+hyperedges from the resulting dependent joins in g->special.
+---
+ contrib/lindp/Makefile                        |   3 +-
+ contrib/lindp/REVIEW.md                       |  21 +-
+ .../lindp_fail_indirect_lateral_phv.out       | 493 ++++++++++++++++++
+ contrib/lindp/lindp_graph.c                   | 161 ++++--
+ contrib/lindp/meson.build                     |   1 +
+ .../sql/lindp_fail_indirect_lateral_phv.sql   | 257 +++++++++
+ 6 files changed, 882 insertions(+), 54 deletions(-)
+ create mode 100644 contrib/lindp/expected/lindp_fail_indirect_lateral_phv.out
+ create mode 100644 contrib/lindp/sql/lindp_fail_indirect_lateral_phv.sql
+
+diff --git a/contrib/lindp/Makefile b/contrib/lindp/Makefile
+index 6938f7a90df..4839de8a8cf 100644
+--- a/contrib/lindp/Makefile
++++ b/contrib/lindp/Makefile
+@@ -44,7 +44,8 @@ REGRESS = \
+ 	lindp3_lateral_fail \
+ 	lindp3_linearization_fail \
+ 	subplan_targetlist_failure \
+-	syn_min_righthand_outer_joins
++	syn_min_righthand_outer_joins \
++	lindp_fail_indirect_lateral_phv
+ 
+ ifdef USE_PGXS
+ PG_CONFIG = pg_config
+diff --git a/contrib/lindp/REVIEW.md b/contrib/lindp/REVIEW.md
+index 129aaa1a5d8..24519ed55c2 100644
+--- a/contrib/lindp/REVIEW.md
++++ b/contrib/lindp/REVIEW.md
+@@ -266,8 +266,9 @@ The nodes are the `initial_rels` of the join search. Edges are of these kinds
+   nodes (`lindp_add_clause_edges`). The clause is split by its
+   `left_relids` / `right_relids` when possible; otherwise the edge is the
+   last node against the rest.
+-- **LATERAL**: (referenced nodes, referencing node), from `lateral_relids`
+-  when `hasLateralRTEs` is set (`lindp_add_lateral_edges`).
++- **LATERAL**: (referenced nodes, referencing node or `ph_eval_at` set) for
++  each dependent join when `hasLateralRTEs` is set
++  (`lindp_add_lateral_edges`).
+ - **SPECIAL**: (min_lefthand, min_righthand) for each special join in
+   `join_info_list` (`lindp_add_special_edges`).
+ - **CROSS**: crossproduct edges (Sec. 6), and the edges that connect a
+@@ -325,14 +326,16 @@ references) and by fuzzing.
+ 
+ ### 3.3 Lateral references
+ 
+-A node with lateral references becomes a "dependent join" on the referenced
+-nodes (`lindp_collect_lateral_joins`). The closure treats it like a special
+-join: the node has to be joined to a set containing all the referenced nodes.
++A node with direct lateral references (or the `ph_eval_at` set of a
++join-level `PlaceHolderVar` with lateral references) becomes a "dependent
++join" on the referenced nodes (`lindp_collect_lateral_joins`). The closure
++treats it like a special join: the node or evaluation set has to be joined
++to a set containing all the referenced nodes.
+ 
+-- References satisfied by a special join with the node on its right-hand
+-  side are dropped (`lindp_lateral_refs`).
+-- If a node inside a rigid set references nodes outside it, the whole rigid
+-  set becomes dependent.
++- References satisfied by a special join with the node (or evaluation set)
++  on its right-hand side are dropped (`lindp_add_lateral_unit`).
++- If a node (or evaluation set) inside a rigid set references nodes outside
++  it, the whole rigid set becomes dependent.
+ 
+ Impact: this rule is stricter than `join_is_legal` plus `have_dangerous_phv`.
+ Those allow a lateral relation to be joined to other relations first,
+diff --git a/contrib/lindp/expected/lindp_fail_indirect_lateral_phv.out b/contrib/lindp/expected/lindp_fail_indirect_lateral_phv.out
+new file mode 100644
+index 00000000000..74521bc95be
+--- /dev/null
++++ b/contrib/lindp/expected/lindp_fail_indirect_lateral_phv.out
+@@ -0,0 +1,493 @@
++-- ===========================================================================
++-- Queries where LinDP++ fails to find a valid join tree due to indirect
++-- lateral dependencies introduced by join-level PlaceHolderVars (PHVs),
++-- while both standard_join_search() and GEQO find valid plans.
++--
++-- Why LinDP++ fails:
++--   When a pulled-up LATERAL subquery on the nullable side of an outer join
++--   evaluates a non-strict expression (such as COALESCE) that references both
++--   relations inside the subquery ({b, c}) and an outer relation ({a}),
++--   PostgreSQL wraps that expression in a PlaceHolderVar with:
++--     ph_eval_at = {b, c}
++--     ph_lateral = {a}
++--
++--   In create_lateral_join_info(), PostgreSQL adds {a} to b->lateral_relids
++--   and c->lateral_relids, but leaves b->direct_lateral_relids and
++--   c->direct_lateral_relids empty because the lateral reference is only
++--   indirect (via the PHV evaluated at {b, c}).  Consequently, join_is_legal()
++--   forbids joining {a} directly with {b} or {c} alone; {b, c} must be joined
++--   first, after which the join relation {b, c} acquires {a} in its
++--   direct_lateral_relids and can legally join with {a}.
++--
++--   However, lindp_lateral_refs() in lindp_graph.c inspects rel->lateral_relids
++--   rather than rel->direct_lateral_relids, so lindp_collect_lateral_joins()
++--   records dependent joins {a} -> {b} and {a} -> {c}.  lindp_close_nodes()
++--   then closes any node set containing {b} or {c} to also include {a}, turning
++--   the inner-join edge {b} - {c} into the hyperedge {a, b} - {c}.  In the
++--   resulting hypergraph, {b} and {c} have no edge connecting them without
++--   {a}, while joining {a} with {b} or {c} is rejected by join_is_legal().
++--   Every linearization fails in linearized_dp() with:
++--     ERROR:  LinDP++: no valid join tree for linearization ...
++--   (and aborts with Assert(false) in assert-enabled builds).
++-- ===========================================================================
++LOAD 'lindp';
++DROP TABLE IF EXISTS phv_x, phv_a, phv_b, phv_c,
++	phv_p1, phv_p2, phv_p3, phv_p4, phv_p5, phv_p6, phv_p7, phv_p8 CASCADE;
++NOTICE:  table "phv_x" does not exist, skipping
++NOTICE:  table "phv_a" does not exist, skipping
++NOTICE:  table "phv_b" does not exist, skipping
++NOTICE:  table "phv_c" does not exist, skipping
++NOTICE:  table "phv_p1" does not exist, skipping
++NOTICE:  table "phv_p2" does not exist, skipping
++NOTICE:  table "phv_p3" does not exist, skipping
++NOTICE:  table "phv_p4" does not exist, skipping
++NOTICE:  table "phv_p5" does not exist, skipping
++NOTICE:  table "phv_p6" does not exist, skipping
++NOTICE:  table "phv_p7" does not exist, skipping
++NOTICE:  table "phv_p8" does not exist, skipping
++CREATE TABLE phv_x (id int, x int, y int);
++CREATE TABLE phv_a (id int, x int, y int);
++CREATE TABLE phv_b (id int, x int, y int);
++CREATE TABLE phv_c (id int, x int, y int);
++CREATE TABLE phv_p1 (id int, x int, y int);
++CREATE TABLE phv_p2 (id int, x int, y int);
++CREATE TABLE phv_p3 (id int, x int, y int);
++CREATE TABLE phv_p4 (id int, x int, y int);
++CREATE TABLE phv_p5 (id int, x int, y int);
++CREATE TABLE phv_p6 (id int, x int, y int);
++CREATE TABLE phv_p7 (id int, x int, y int);
++CREATE TABLE phv_p8 (id int, x int, y int);
++INSERT INTO phv_x  SELECT g, g % 10, g % 7 FROM generate_series(1, 100) g;
++INSERT INTO phv_a  SELECT g, g % 10, g % 7 FROM generate_series(1, 100) g;
++INSERT INTO phv_b  SELECT g, g % 10, g % 7 FROM generate_series(1, 100) g;
++INSERT INTO phv_c  SELECT g, g % 10, g % 7 FROM generate_series(1, 100) g;
++INSERT INTO phv_p1 SELECT g, g % 10, g % 7 FROM generate_series(1, 10)  g;
++INSERT INTO phv_p2 SELECT g, g % 10, g % 7 FROM generate_series(1, 10)  g;
++INSERT INTO phv_p3 SELECT g, g % 10, g % 7 FROM generate_series(1, 10)  g;
++INSERT INTO phv_p4 SELECT g, g % 10, g % 7 FROM generate_series(1, 10)  g;
++INSERT INTO phv_p5 SELECT g, g % 10, g % 7 FROM generate_series(1, 10)  g;
++INSERT INTO phv_p6 SELECT g, g % 10, g % 7 FROM generate_series(1, 10)  g;
++INSERT INTO phv_p7 SELECT g, g % 10, g % 7 FROM generate_series(1, 10)  g;
++INSERT INTO phv_p8 SELECT g, g % 10, g % 7 FROM generate_series(1, 10)  g;
++ANALYZE phv_x, phv_a, phv_b, phv_c,
++	phv_p1, phv_p2, phv_p3, phv_p4, phv_p5, phv_p6, phv_p7, phv_p8;
++SET join_collapse_limit = 100;
++SET from_collapse_limit = 100;
++SET max_parallel_workers_per_gather = 0;
++-- ---------------------------------------------------------------------------
++-- Positive controls: standard join search and GEQO both succeed on all three
++-- queries below.
++-- ---------------------------------------------------------------------------
++SET lindp.enabled = off;
++SET geqo = off;
++-- Query 1 (4-table minimal indirect-lateral PHV): standard search succeeds
++EXPLAIN (COSTS OFF)
++SELECT phv_x.id, ss.v
++FROM phv_x
++LEFT JOIN
++	(phv_a CROSS JOIN LATERAL
++		(SELECT coalesce(phv_b.x, phv_c.y, phv_a.x) AS v
++		 FROM phv_b JOIN phv_c ON phv_b.id = phv_c.id) ss)
++ON phv_x.id = phv_a.id;
++                   QUERY PLAN                   
++------------------------------------------------
++ Hash Right Join
++   Hash Cond: (phv_a.id = phv_x.id)
++   ->  Nested Loop
++         ->  Seq Scan on phv_a
++         ->  Hash Join
++               Hash Cond: (phv_b.id = phv_c.id)
++               ->  Seq Scan on phv_b
++               ->  Hash
++                     ->  Seq Scan on phv_c
++   ->  Hash
++         ->  Seq Scan on phv_x
++(11 rows)
++
++-- Query 2 (4-table FROM-less LATERAL with reduced FULL JOIN): standard succeeds
++EXPLAIN (COSTS OFF)
++SELECT s2.v0
++FROM phv_x r1
++LEFT JOIN
++	((phv_a r3
++	  FULL JOIN (SELECT 3 AS v0 FROM phv_b r5, phv_c r7 WHERE r5.id = r7.y) s1
++	  ON r3.y = s1.v0)
++	 JOIN LATERAL (SELECT coalesce(r1.x, 2) AS v0, s1.v0 AS v1) s2
++	 ON r3.y = s2.v1)
++ON r1.id = r3.y
++WHERE r3.id = 1;
++                       QUERY PLAN                       
++--------------------------------------------------------
++ Nested Loop
++   ->  Seq Scan on phv_x r1
++   ->  Hash Right Join
++         Hash Cond: ((3) = r3.y)
++         Filter: (r3.y = (3))
++         ->  Hash Join
++               Hash Cond: (r7.y = r5.id)
++               ->  Seq Scan on phv_c r7
++               ->  Hash
++                     ->  Seq Scan on phv_b r5
++         ->  Hash
++               ->  Seq Scan on phv_a r3
++                     Filter: ((id = 1) AND (r1.id = y))
++(13 rows)
++
++-- Query 3 (12-relation version at default lindp.min_relations = 12): standard succeeds
++EXPLAIN (COSTS OFF)
++SELECT phv_x.id, ss.v
++FROM phv_x
++LEFT JOIN
++	(phv_a CROSS JOIN LATERAL
++		(SELECT coalesce(phv_b.x, phv_c.y, phv_a.x) AS v
++		 FROM phv_b JOIN phv_c ON phv_b.id = phv_c.id) ss)
++ON phv_x.id = phv_a.id
++JOIN phv_p1 ON phv_p1.id = phv_x.id
++JOIN phv_p2 ON phv_p2.id = phv_p1.id
++JOIN phv_p3 ON phv_p3.id = phv_p2.id
++JOIN phv_p4 ON phv_p4.id = phv_p3.id
++JOIN phv_p5 ON phv_p5.id = phv_p4.id
++JOIN phv_p6 ON phv_p6.id = phv_p5.id
++JOIN phv_p7 ON phv_p7.id = phv_p6.id
++JOIN phv_p8 ON phv_p8.id = phv_p7.id;
++                                           QUERY PLAN                                            
++-------------------------------------------------------------------------------------------------
++ Nested Loop
++   Join Filter: (phv_x.id = phv_p1.id)
++   ->  Nested Loop
++         Join Filter: (phv_x.id = phv_p8.id)
++         ->  Nested Loop
++               Join Filter: (phv_x.id = phv_p7.id)
++               ->  Nested Loop
++                     Join Filter: (phv_x.id = phv_p6.id)
++                     ->  Nested Loop
++                           Join Filter: (phv_x.id = phv_p5.id)
++                           ->  Hash Right Join
++                                 Hash Cond: (phv_a.id = phv_x.id)
++                                 ->  Nested Loop
++                                       ->  Seq Scan on phv_a
++                                       ->  Hash Join
++                                             Hash Cond: (phv_b.id = phv_c.id)
++                                             ->  Seq Scan on phv_b
++                                             ->  Hash
++                                                   ->  Seq Scan on phv_c
++                                 ->  Hash
++                                       ->  Hash Join
++                                             Hash Cond: (phv_p4.id = phv_x.id)
++                                             ->  Seq Scan on phv_p4
++                                             ->  Hash
++                                                   ->  Hash Join
++                                                         Hash Cond: (phv_x.id = phv_p3.id)
++                                                         ->  Hash Join
++                                                               Hash Cond: (phv_x.id = phv_p2.id)
++                                                               ->  Seq Scan on phv_x
++                                                               ->  Hash
++                                                                     ->  Seq Scan on phv_p2
++                                                         ->  Hash
++                                                               ->  Seq Scan on phv_p3
++                           ->  Materialize
++                                 ->  Seq Scan on phv_p5
++                     ->  Seq Scan on phv_p6
++               ->  Seq Scan on phv_p7
++         ->  Seq Scan on phv_p8
++   ->  Seq Scan on phv_p1
++(39 rows)
++
++-- Positive controls with GEQO: all three queries also succeed under GEQO
++SET geqo = on;
++SET geqo_threshold = 2;
++SET geqo_seed = 0.5;
++EXPLAIN (COSTS OFF)
++SELECT phv_x.id, ss.v
++FROM phv_x
++LEFT JOIN
++	(phv_a CROSS JOIN LATERAL
++		(SELECT coalesce(phv_b.x, phv_c.y, phv_a.x) AS v
++		 FROM phv_b JOIN phv_c ON phv_b.id = phv_c.id) ss)
++ON phv_x.id = phv_a.id;
++                   QUERY PLAN                   
++------------------------------------------------
++ Hash Right Join
++   Hash Cond: (phv_a.id = phv_x.id)
++   ->  Nested Loop
++         ->  Seq Scan on phv_a
++         ->  Hash Join
++               Hash Cond: (phv_c.id = phv_b.id)
++               ->  Seq Scan on phv_c
++               ->  Hash
++                     ->  Seq Scan on phv_b
++   ->  Hash
++         ->  Seq Scan on phv_x
++(11 rows)
++
++EXPLAIN (COSTS OFF)
++SELECT s2.v0
++FROM phv_x r1
++LEFT JOIN
++	((phv_a r3
++	  FULL JOIN (SELECT 3 AS v0 FROM phv_b r5, phv_c r7 WHERE r5.id = r7.y) s1
++	  ON r3.y = s1.v0)
++	 JOIN LATERAL (SELECT coalesce(r1.x, 2) AS v0, s1.v0 AS v1) s2
++	 ON r3.y = s2.v1)
++ON r1.id = r3.y
++WHERE r3.id = 1;
++                       QUERY PLAN                       
++--------------------------------------------------------
++ Nested Loop
++   ->  Seq Scan on phv_x r1
++   ->  Hash Right Join
++         Hash Cond: ((3) = r3.y)
++         Filter: (r3.y = (3))
++         ->  Hash Join
++               Hash Cond: (r7.y = r5.id)
++               ->  Seq Scan on phv_c r7
++               ->  Hash
++                     ->  Seq Scan on phv_b r5
++         ->  Hash
++               ->  Seq Scan on phv_a r3
++                     Filter: ((id = 1) AND (r1.id = y))
++(13 rows)
++
++EXPLAIN (COSTS OFF)
++SELECT phv_x.id, ss.v
++FROM phv_x
++LEFT JOIN
++	(phv_a CROSS JOIN LATERAL
++		(SELECT coalesce(phv_b.x, phv_c.y, phv_a.x) AS v
++		 FROM phv_b JOIN phv_c ON phv_b.id = phv_c.id) ss)
++ON phv_x.id = phv_a.id
++JOIN phv_p1 ON phv_p1.id = phv_x.id
++JOIN phv_p2 ON phv_p2.id = phv_p1.id
++JOIN phv_p3 ON phv_p3.id = phv_p2.id
++JOIN phv_p4 ON phv_p4.id = phv_p3.id
++JOIN phv_p5 ON phv_p5.id = phv_p4.id
++JOIN phv_p6 ON phv_p6.id = phv_p5.id
++JOIN phv_p7 ON phv_p7.id = phv_p6.id
++JOIN phv_p8 ON phv_p8.id = phv_p7.id;
++                                        QUERY PLAN                                         
++-------------------------------------------------------------------------------------------
++ Merge Join
++   Merge Cond: (phv_x.id = phv_p1.id)
++   ->  Merge Join
++         Merge Cond: (phv_x.id = phv_p2.id)
++         ->  Nested Loop Left Join
++               Join Filter: (phv_x.id = phv_a.id)
++               ->  Nested Loop
++                     Join Filter: (phv_x.id = phv_p7.id)
++                     ->  Nested Loop
++                           Join Filter: (phv_x.id = phv_p6.id)
++                           ->  Nested Loop
++                                 Join Filter: (phv_x.id = phv_p5.id)
++                                 ->  Merge Join
++                                       Merge Cond: (phv_x.id = phv_p4.id)
++                                       ->  Sort
++                                             Sort Key: phv_p8.id
++                                             ->  Hash Join
++                                                   Hash Cond: (phv_x.id = phv_p3.id)
++                                                   ->  Hash Join
++                                                         Hash Cond: (phv_x.id = phv_p8.id)
++                                                         ->  Seq Scan on phv_x
++                                                         ->  Hash
++                                                               ->  Seq Scan on phv_p8
++                                                   ->  Hash
++                                                         ->  Seq Scan on phv_p3
++                                       ->  Sort
++                                             Sort Key: phv_p4.id
++                                             ->  Seq Scan on phv_p4
++                                 ->  Seq Scan on phv_p5
++                           ->  Seq Scan on phv_p6
++                     ->  Seq Scan on phv_p7
++               ->  Nested Loop
++                     ->  Seq Scan on phv_a
++                     ->  Hash Join
++                           Hash Cond: (phv_c.id = phv_b.id)
++                           ->  Seq Scan on phv_c
++                           ->  Hash
++                                 ->  Seq Scan on phv_b
++         ->  Sort
++               Sort Key: phv_p2.id
++               ->  Seq Scan on phv_p2
++   ->  Sort
++         Sort Key: phv_p1.id
++         ->  Seq Scan on phv_p1
++(44 rows)
++
++-- ---------------------------------------------------------------------------
++-- Queries under LinDP++
++-- ---------------------------------------------------------------------------
++RESET geqo_seed;
++SET geqo = off;
++SET geqo_threshold = 12;
++SET lindp.enabled = on;
++-- Query 3 first (uses default lindp.min_relations = 12 and lindp.seeds = 10):
++EXPLAIN (COSTS OFF)
++SELECT phv_x.id, ss.v
++FROM phv_x
++LEFT JOIN
++	(phv_a CROSS JOIN LATERAL
++		(SELECT coalesce(phv_b.x, phv_c.y, phv_a.x) AS v
++		 FROM phv_b JOIN phv_c ON phv_b.id = phv_c.id) ss)
++ON phv_x.id = phv_a.id
++JOIN phv_p1 ON phv_p1.id = phv_x.id
++JOIN phv_p2 ON phv_p2.id = phv_p1.id
++JOIN phv_p3 ON phv_p3.id = phv_p2.id
++JOIN phv_p4 ON phv_p4.id = phv_p3.id
++JOIN phv_p5 ON phv_p5.id = phv_p4.id
++JOIN phv_p6 ON phv_p6.id = phv_p5.id
++JOIN phv_p7 ON phv_p7.id = phv_p6.id
++JOIN phv_p8 ON phv_p8.id = phv_p7.id;
++                                           QUERY PLAN                                            
++-------------------------------------------------------------------------------------------------
++ Hash Right Join
++   Hash Cond: (phv_a.id = phv_x.id)
++   ->  Nested Loop
++         ->  Seq Scan on phv_a
++         ->  Hash Join
++               Hash Cond: (phv_b.id = phv_c.id)
++               ->  Seq Scan on phv_b
++               ->  Hash
++                     ->  Seq Scan on phv_c
++   ->  Hash
++         ->  Nested Loop
++               Join Filter: (phv_p1.id = phv_p8.id)
++               ->  Nested Loop
++                     Join Filter: (phv_p1.id = phv_p7.id)
++                     ->  Nested Loop
++                           Join Filter: (phv_p1.id = phv_p6.id)
++                           ->  Nested Loop
++                                 Join Filter: (phv_p1.id = phv_p5.id)
++                                 ->  Nested Loop
++                                       Join Filter: (phv_p1.id = phv_p4.id)
++                                       ->  Hash Join
++                                             Hash Cond: (phv_p3.id = phv_p1.id)
++                                             ->  Seq Scan on phv_p3
++                                             ->  Hash
++                                                   ->  Hash Join
++                                                         Hash Cond: (phv_x.id = phv_p1.id)
++                                                         ->  Hash Join
++                                                               Hash Cond: (phv_x.id = phv_p2.id)
++                                                               ->  Seq Scan on phv_x
++                                                               ->  Hash
++                                                                     ->  Seq Scan on phv_p2
++                                                         ->  Hash
++                                                               ->  Seq Scan on phv_p1
++                                       ->  Seq Scan on phv_p4
++                                 ->  Seq Scan on phv_p5
++                           ->  Seq Scan on phv_p6
++                     ->  Seq Scan on phv_p7
++               ->  Seq Scan on phv_p8
++(38 rows)
++
++-- Query 1 (4-table minimal reproducer, with lindp.min_relations = 2 and all seeds):
++SET lindp.min_relations = 2;
++SET lindp.seeds = 0;
++EXPLAIN (COSTS OFF)
++SELECT phv_x.id, ss.v
++FROM phv_x
++LEFT JOIN
++	(phv_a CROSS JOIN LATERAL
++		(SELECT coalesce(phv_b.x, phv_c.y, phv_a.x) AS v
++		 FROM phv_b JOIN phv_c ON phv_b.id = phv_c.id) ss)
++ON phv_x.id = phv_a.id;
++                   QUERY PLAN                   
++------------------------------------------------
++ Hash Right Join
++   Hash Cond: (phv_a.id = phv_x.id)
++   ->  Nested Loop
++         ->  Seq Scan on phv_a
++         ->  Hash Join
++               Hash Cond: (phv_b.id = phv_c.id)
++               ->  Seq Scan on phv_b
++               ->  Hash
++                     ->  Seq Scan on phv_c
++   ->  Hash
++         ->  Seq Scan on phv_x
++(11 rows)
++
++SELECT count(*), count(ss.v), sum(ss.v)
++FROM phv_x
++LEFT JOIN
++	(phv_a CROSS JOIN LATERAL
++		(SELECT coalesce(phv_b.x, phv_c.y, phv_a.x) AS v
++		 FROM phv_b JOIN phv_c ON phv_b.id = phv_c.id) ss)
++ON phv_x.id = phv_a.id;
++ count | count |  sum  
++-------+-------+-------
++ 10000 | 10000 | 45000
++(1 row)
++
++-- Query 2 (4-table FROM-less LATERAL with reduced FULL JOIN):
++EXPLAIN (COSTS OFF)
++SELECT s2.v0
++FROM phv_x r1
++LEFT JOIN
++	((phv_a r3
++	  FULL JOIN (SELECT 3 AS v0 FROM phv_b r5, phv_c r7 WHERE r5.id = r7.y) s1
++	  ON r3.y = s1.v0)
++	 JOIN LATERAL (SELECT coalesce(r1.x, 2) AS v0, s1.v0 AS v1) s2
++	 ON r3.y = s2.v1)
++ON r1.id = r3.y
++WHERE r3.id = 1;
++                       QUERY PLAN                       
++--------------------------------------------------------
++ Nested Loop
++   ->  Seq Scan on phv_x r1
++   ->  Hash Right Join
++         Hash Cond: ((3) = r3.y)
++         Filter: (r3.y = (3))
++         ->  Hash Join
++               Hash Cond: (r7.y = r5.id)
++               ->  Seq Scan on phv_c r7
++               ->  Hash
++                     ->  Seq Scan on phv_b r5
++         ->  Hash
++               ->  Seq Scan on phv_a r3
++                     Filter: ((id = 1) AND (r1.id = y))
++(13 rows)
++
++SELECT count(*), count(s2.v0), sum(s2.v0)
++FROM phv_x r1
++LEFT JOIN
++	((phv_a r3
++	  FULL JOIN (SELECT 3 AS v0 FROM phv_b r5, phv_c r7 WHERE r5.id = r7.y) s1
++	  ON r3.y = s1.v0)
++	 JOIN LATERAL (SELECT coalesce(r1.x, 2) AS v0, s1.v0 AS v1) s2
++	 ON r3.y = s2.v1)
++ON r1.id = r3.y
++WHERE r3.id = 1;
++ count | count | sum 
++-------+-------+-----
++     0 |     0 |    
++(1 row)
++
++-- Verify results match standard join search
++SET lindp.enabled = off;
++SELECT count(*), count(ss.v), sum(ss.v)
++FROM phv_x
++LEFT JOIN
++	(phv_a CROSS JOIN LATERAL
++		(SELECT coalesce(phv_b.x, phv_c.y, phv_a.x) AS v
++		 FROM phv_b JOIN phv_c ON phv_b.id = phv_c.id) ss)
++ON phv_x.id = phv_a.id;
++ count | count |  sum  
++-------+-------+-------
++ 10000 | 10000 | 45000
++(1 row)
++
++SELECT count(*), count(s2.v0), sum(s2.v0)
++FROM phv_x r1
++LEFT JOIN
++	((phv_a r3
++	  FULL JOIN (SELECT 3 AS v0 FROM phv_b r5, phv_c r7 WHERE r5.id = r7.y) s1
++	  ON r3.y = s1.v0)
++	 JOIN LATERAL (SELECT coalesce(r1.x, 2) AS v0, s1.v0 AS v1) s2
++	 ON r3.y = s2.v1)
++ON r1.id = r3.y
++WHERE r3.id = 1;
++ count | count | sum 
++-------+-------+-----
++     0 |     0 |    
++(1 row)
++
++DROP TABLE phv_x, phv_a, phv_b, phv_c,
++	phv_p1, phv_p2, phv_p3, phv_p4, phv_p5, phv_p6, phv_p7, phv_p8 CASCADE;
+diff --git a/contrib/lindp/lindp_graph.c b/contrib/lindp/lindp_graph.c
+index 83228e2594e..63b3e44bedf 100644
+--- a/contrib/lindp/lindp_graph.c
++++ b/contrib/lindp/lindp_graph.c
+@@ -531,6 +531,54 @@ lindp_add_dependent_join(LinDPGraph *g, Bitmapset *lhs, Bitmapset *rhs)
+ 	g->special = lappend(g->special, sj);
+ }
+ 
++/*
++ * lindp_add_lateral_unit
++ *		Add dependent joins for a node (or the evaluation set of a
++ *		PlaceHolderVar) with the given lateral references, walking the
++ *		rigid sets containing it.
++ */
++static void
++lindp_add_lateral_unit(LinDPGraph *g, Bitmapset *refs, Bitmapset *unit)
++{
++	ListCell   *lc;
++
++	refs = bms_del_members(bms_copy(refs), unit);
++
++	foreach(lc, g->special)
++	{
++		LinDPSpecialJoin *sj = (LinDPSpecialJoin *) lfirst(lc);
++
++		if (!sj->lateral && bms_is_subset(unit, sj->rhs))
++			refs = bms_del_members(refs, sj->lhs);
++	}
++
++	if (bms_is_empty(refs))
++		return;
++
++	/* the rigid sets are sorted by size, so nested sets come first */
++	unit = bms_copy(unit);
++	foreach(lc, g->rigid)
++	{
++		Bitmapset  *rigid = (Bitmapset *) lfirst(lc);
++		Bitmapset  *inner;
++
++		if (!bms_is_subset(unit, rigid))
++			continue;
++
++		inner = bms_intersect(refs, rigid);
++		if (!bms_is_empty(inner))
++		{
++			lindp_add_dependent_join(g, inner, unit);
++			refs = bms_del_members(refs, inner);
++		}
++
++		unit = bms_add_members(unit, rigid);
++	}
++
++	if (!bms_is_empty(refs))
++		lindp_add_dependent_join(g, refs, unit);
++}
++
+ /*
+  * lindp_collect_lateral_joins
+  *		Collect the dependent joins implied by lateral references.
+@@ -547,56 +595,87 @@ lindp_add_dependent_join(LinDPGraph *g, Bitmapset *lhs, Bitmapset *rhs)
+  * min_righthand of a special join has to be joined to a set containing the
+  * min_lefthand.
+  *
+- * If the node is part of a rigid set, and the referenced nodes are outside
+- * of it, the whole rigid set has to be joined to them (the joins within the
+- * rigid set may be parameterized).  So we walk the rigid sets containing the
+- * node, from the smallest one, and the references to nodes in the rigid set
+- * (but outside the smaller ones) make a dependent join of the smaller rigid
+- * set (or the node itself).  The remaining references make a dependent join
+- * of the largest rigid set.
++ * For a PlaceHolderVar with lateral references whose ph_eval_at spans
++ * multiple nodes, create_lateral_join_info() charges ph_lateral to each
++ * member baserel's lateral_relids, while leaving direct_lateral_relids
++ * without it; add_placeholders_to_joinrel() only adds ph_lateral to
++ * direct_lateral_relids once all of ph_eval_at has been joined.  Therefore,
++ * per-node dependent joins are built from direct_lateral_relids (closed
++ * transitively across nodes), while lateral references of join-level
++ * PlaceHolderVars make a dependent join of ph_eval_at as a whole.
+  *
+- * References to nodes in the min_lefthand of a special join with the node on
++ * If the node (or ph_eval_at set) is part of a rigid set, and the referenced
++ * nodes are outside of it, the whole rigid set has to be joined to them (the
++ * joins within the rigid set may be parameterized).  So we walk the rigid
++ * sets containing it, from the smallest one, and the references to nodes in
++ * the rigid set (but outside the smaller ones) make a dependent join of the
++ * smaller rigid set (or the initial set itself).  The remaining references
++ * make a dependent join of the largest rigid set.
++ *
++ * References to nodes in the min_lefthand of a special join with the unit on
+  * the right-hand side are not included, those are satisfied by performing
+  * the special join as a nestloop.
+  */
+ static void
+ lindp_collect_lateral_joins(LinDPGraph *g)
+ {
++	Bitmapset **direct;
++	ListCell   *lc;
++
+ 	if (!g->root->hasLateralRTEs)
+ 		return;
+ 
++	direct = palloc_array(Bitmapset *, g->nnodes);
+ 	for (int i = 0; i < g->nnodes; i++)
+ 	{
+-		Bitmapset  *refs = lindp_lateral_refs(g, i);
+-		Bitmapset  *unit;
+-		ListCell   *lc;
+-
+-		if (bms_is_empty(refs))
+-			continue;
++		direct[i] = lindp_relids_to_nodes(g, g->rels[i]->direct_lateral_relids,
++										  NULL);
++		direct[i] = bms_del_member(direct[i], i);
++	}
+ 
+-		/* the rigid sets are sorted by size, so nested sets come first */
+-		unit = bms_make_singleton(i);
+-		foreach(lc, g->rigid)
++	/* transitive closure of direct node-level lateral references */
++	for (int k = 0; k < g->nnodes; k++)
++	{
++		for (int i = 0; i < g->nnodes; i++)
+ 		{
+-			Bitmapset  *rigid = (Bitmapset *) lfirst(lc);
+-			Bitmapset  *inner;
++			if (bms_is_member(k, direct[i]))
++				direct[i] = bms_add_members(direct[i], direct[k]);
++		}
++	}
+ 
+-			if (!bms_is_member(i, rigid))
+-				continue;
++	for (int i = 0; i < g->nnodes; i++)
++	{
++		if (!bms_is_empty(direct[i]))
++			lindp_add_lateral_unit(g, direct[i], bms_make_singleton(i));
++	}
+ 
+-			inner = bms_intersect(refs, rigid);
+-			if (!bms_is_empty(inner))
+-			{
+-				lindp_add_dependent_join(g, inner, unit);
+-				refs = bms_del_members(refs, inner);
+-			}
++	foreach(lc, g->root->placeholder_list)
++	{
++		PlaceHolderInfo *phinfo = (PlaceHolderInfo *) lfirst(lc);
++		Bitmapset  *eval_at;
++		Bitmapset  *refs;
++		bool		complete = true;
++
++		if (bms_is_empty(phinfo->ph_lateral))
++			continue;
++
++		eval_at = lindp_relids_to_nodes(g, phinfo->ph_eval_at, &complete);
++		if (!complete || bms_num_members(eval_at) <= 1)
++			continue;
++
++		refs = lindp_relids_to_nodes(g, phinfo->ph_lateral, NULL);
++		refs = bms_del_members(refs, eval_at);
+ 
+-			unit = bms_add_members(unit, rigid);
++		for (int i = 0; i < g->nnodes; i++)
++		{
++			if (bms_is_member(i, refs))
++				refs = bms_add_members(refs, direct[i]);
+ 		}
+ 
+-		if (!bms_is_empty(refs))
+-			lindp_add_dependent_join(g, refs, unit);
++		lindp_add_lateral_unit(g, refs, eval_at);
+ 	}
++
++	pfree(direct);
+ }
+ 
+ /*
+@@ -1209,32 +1288,26 @@ lindp_add_special_edges(LinDPGraph *g)
+ 
+ /*
+  * lindp_add_lateral_edges
+- *		Add a hyperedge (lateral_relids, rel) for each node with lateral
+- *		references to other nodes.
++ *		Add a hyperedge (lhs, rhs) for each dependent join.
+  */
+ static void
+ lindp_add_lateral_edges(LinDPGraph *g)
+ {
++	ListCell   *lc;
++
+ 	if (!g->root->hasLateralRTEs)
+ 		return;
+ 
+-	for (int i = 0; i < g->nnodes; i++)
++	foreach(lc, g->special)
+ 	{
+-		RelOptInfo *rel = g->rels[i];
+-		Bitmapset  *refs;
++		LinDPSpecialJoin *sj = (LinDPSpecialJoin *) lfirst(lc);
+ 		int			idx PG_USED_FOR_ASSERTS_ONLY;
+ 
+-		if (bms_is_empty(rel->lateral_relids))
+-			continue;
+-
+-		/* references to rels outside this join search are ignored */
+-		refs = lindp_relids_to_nodes(g, rel->lateral_relids, NULL);
+-		refs = bms_del_member(refs, i);
+-		if (bms_is_empty(refs))
++		if (!sj->lateral)
+ 			continue;
+ 
+-		idx = lindp_add_edge(g, LINDP_EDGE_LATERAL, JOIN_INNER, refs,
+-							 bms_make_singleton(i), NIL);
++		idx = lindp_add_edge(g, LINDP_EDGE_LATERAL, JOIN_INNER, sj->lhs,
++							 sj->rhs, NIL);
+ 
+ 		/*
+ 		 * Every lateral reference has to be satisfiable by some join (the
+diff --git a/contrib/lindp/meson.build b/contrib/lindp/meson.build
+index 019a0e787af..0be85cffaf8 100644
+--- a/contrib/lindp/meson.build
++++ b/contrib/lindp/meson.build
+@@ -59,6 +59,7 @@ tests += {
+       'lindp3_linearization_fail',
+       'subplan_targetlist_failure',
+       'syn_min_righthand_outer_joins',
++      'lindp_fail_indirect_lateral_phv',
+     ],
+   },
+ }
+diff --git a/contrib/lindp/sql/lindp_fail_indirect_lateral_phv.sql b/contrib/lindp/sql/lindp_fail_indirect_lateral_phv.sql
+new file mode 100644
+index 00000000000..a2504753413
+--- /dev/null
++++ b/contrib/lindp/sql/lindp_fail_indirect_lateral_phv.sql
+@@ -0,0 +1,257 @@
++-- ===========================================================================
++-- Queries where LinDP++ fails to find a valid join tree due to indirect
++-- lateral dependencies introduced by join-level PlaceHolderVars (PHVs),
++-- while both standard_join_search() and GEQO find valid plans.
++--
++-- Why LinDP++ fails:
++--   When a pulled-up LATERAL subquery on the nullable side of an outer join
++--   evaluates a non-strict expression (such as COALESCE) that references both
++--   relations inside the subquery ({b, c}) and an outer relation ({a}),
++--   PostgreSQL wraps that expression in a PlaceHolderVar with:
++--     ph_eval_at = {b, c}
++--     ph_lateral = {a}
++--
++--   In create_lateral_join_info(), PostgreSQL adds {a} to b->lateral_relids
++--   and c->lateral_relids, but leaves b->direct_lateral_relids and
++--   c->direct_lateral_relids empty because the lateral reference is only
++--   indirect (via the PHV evaluated at {b, c}).  Consequently, join_is_legal()
++--   forbids joining {a} directly with {b} or {c} alone; {b, c} must be joined
++--   first, after which the join relation {b, c} acquires {a} in its
++--   direct_lateral_relids and can legally join with {a}.
++--
++--   However, lindp_lateral_refs() in lindp_graph.c inspects rel->lateral_relids
++--   rather than rel->direct_lateral_relids, so lindp_collect_lateral_joins()
++--   records dependent joins {a} -> {b} and {a} -> {c}.  lindp_close_nodes()
++--   then closes any node set containing {b} or {c} to also include {a}, turning
++--   the inner-join edge {b} - {c} into the hyperedge {a, b} - {c}.  In the
++--   resulting hypergraph, {b} and {c} have no edge connecting them without
++--   {a}, while joining {a} with {b} or {c} is rejected by join_is_legal().
++--   Every linearization fails in linearized_dp() with:
++--     ERROR:  LinDP++: no valid join tree for linearization ...
++--   (and aborts with Assert(false) in assert-enabled builds).
++-- ===========================================================================
++
++LOAD 'lindp';
++
++DROP TABLE IF EXISTS phv_x, phv_a, phv_b, phv_c,
++	phv_p1, phv_p2, phv_p3, phv_p4, phv_p5, phv_p6, phv_p7, phv_p8 CASCADE;
++
++CREATE TABLE phv_x (id int, x int, y int);
++CREATE TABLE phv_a (id int, x int, y int);
++CREATE TABLE phv_b (id int, x int, y int);
++CREATE TABLE phv_c (id int, x int, y int);
++CREATE TABLE phv_p1 (id int, x int, y int);
++CREATE TABLE phv_p2 (id int, x int, y int);
++CREATE TABLE phv_p3 (id int, x int, y int);
++CREATE TABLE phv_p4 (id int, x int, y int);
++CREATE TABLE phv_p5 (id int, x int, y int);
++CREATE TABLE phv_p6 (id int, x int, y int);
++CREATE TABLE phv_p7 (id int, x int, y int);
++CREATE TABLE phv_p8 (id int, x int, y int);
++
++INSERT INTO phv_x  SELECT g, g % 10, g % 7 FROM generate_series(1, 100) g;
++INSERT INTO phv_a  SELECT g, g % 10, g % 7 FROM generate_series(1, 100) g;
++INSERT INTO phv_b  SELECT g, g % 10, g % 7 FROM generate_series(1, 100) g;
++INSERT INTO phv_c  SELECT g, g % 10, g % 7 FROM generate_series(1, 100) g;
++INSERT INTO phv_p1 SELECT g, g % 10, g % 7 FROM generate_series(1, 10)  g;
++INSERT INTO phv_p2 SELECT g, g % 10, g % 7 FROM generate_series(1, 10)  g;
++INSERT INTO phv_p3 SELECT g, g % 10, g % 7 FROM generate_series(1, 10)  g;
++INSERT INTO phv_p4 SELECT g, g % 10, g % 7 FROM generate_series(1, 10)  g;
++INSERT INTO phv_p5 SELECT g, g % 10, g % 7 FROM generate_series(1, 10)  g;
++INSERT INTO phv_p6 SELECT g, g % 10, g % 7 FROM generate_series(1, 10)  g;
++INSERT INTO phv_p7 SELECT g, g % 10, g % 7 FROM generate_series(1, 10)  g;
++INSERT INTO phv_p8 SELECT g, g % 10, g % 7 FROM generate_series(1, 10)  g;
++
++ANALYZE phv_x, phv_a, phv_b, phv_c,
++	phv_p1, phv_p2, phv_p3, phv_p4, phv_p5, phv_p6, phv_p7, phv_p8;
++
++SET join_collapse_limit = 100;
++SET from_collapse_limit = 100;
++SET max_parallel_workers_per_gather = 0;
++
++-- ---------------------------------------------------------------------------
++-- Positive controls: standard join search and GEQO both succeed on all three
++-- queries below.
++-- ---------------------------------------------------------------------------
++SET lindp.enabled = off;
++SET geqo = off;
++
++-- Query 1 (4-table minimal indirect-lateral PHV): standard search succeeds
++EXPLAIN (COSTS OFF)
++SELECT phv_x.id, ss.v
++FROM phv_x
++LEFT JOIN
++	(phv_a CROSS JOIN LATERAL
++		(SELECT coalesce(phv_b.x, phv_c.y, phv_a.x) AS v
++		 FROM phv_b JOIN phv_c ON phv_b.id = phv_c.id) ss)
++ON phv_x.id = phv_a.id;
++
++-- Query 2 (4-table FROM-less LATERAL with reduced FULL JOIN): standard succeeds
++EXPLAIN (COSTS OFF)
++SELECT s2.v0
++FROM phv_x r1
++LEFT JOIN
++	((phv_a r3
++	  FULL JOIN (SELECT 3 AS v0 FROM phv_b r5, phv_c r7 WHERE r5.id = r7.y) s1
++	  ON r3.y = s1.v0)
++	 JOIN LATERAL (SELECT coalesce(r1.x, 2) AS v0, s1.v0 AS v1) s2
++	 ON r3.y = s2.v1)
++ON r1.id = r3.y
++WHERE r3.id = 1;
++
++-- Query 3 (12-relation version at default lindp.min_relations = 12): standard succeeds
++EXPLAIN (COSTS OFF)
++SELECT phv_x.id, ss.v
++FROM phv_x
++LEFT JOIN
++	(phv_a CROSS JOIN LATERAL
++		(SELECT coalesce(phv_b.x, phv_c.y, phv_a.x) AS v
++		 FROM phv_b JOIN phv_c ON phv_b.id = phv_c.id) ss)
++ON phv_x.id = phv_a.id
++JOIN phv_p1 ON phv_p1.id = phv_x.id
++JOIN phv_p2 ON phv_p2.id = phv_p1.id
++JOIN phv_p3 ON phv_p3.id = phv_p2.id
++JOIN phv_p4 ON phv_p4.id = phv_p3.id
++JOIN phv_p5 ON phv_p5.id = phv_p4.id
++JOIN phv_p6 ON phv_p6.id = phv_p5.id
++JOIN phv_p7 ON phv_p7.id = phv_p6.id
++JOIN phv_p8 ON phv_p8.id = phv_p7.id;
++
++-- Positive controls with GEQO: all three queries also succeed under GEQO
++SET geqo = on;
++SET geqo_threshold = 2;
++SET geqo_seed = 0.5;
++
++EXPLAIN (COSTS OFF)
++SELECT phv_x.id, ss.v
++FROM phv_x
++LEFT JOIN
++	(phv_a CROSS JOIN LATERAL
++		(SELECT coalesce(phv_b.x, phv_c.y, phv_a.x) AS v
++		 FROM phv_b JOIN phv_c ON phv_b.id = phv_c.id) ss)
++ON phv_x.id = phv_a.id;
++
++EXPLAIN (COSTS OFF)
++SELECT s2.v0
++FROM phv_x r1
++LEFT JOIN
++	((phv_a r3
++	  FULL JOIN (SELECT 3 AS v0 FROM phv_b r5, phv_c r7 WHERE r5.id = r7.y) s1
++	  ON r3.y = s1.v0)
++	 JOIN LATERAL (SELECT coalesce(r1.x, 2) AS v0, s1.v0 AS v1) s2
++	 ON r3.y = s2.v1)
++ON r1.id = r3.y
++WHERE r3.id = 1;
++
++EXPLAIN (COSTS OFF)
++SELECT phv_x.id, ss.v
++FROM phv_x
++LEFT JOIN
++	(phv_a CROSS JOIN LATERAL
++		(SELECT coalesce(phv_b.x, phv_c.y, phv_a.x) AS v
++		 FROM phv_b JOIN phv_c ON phv_b.id = phv_c.id) ss)
++ON phv_x.id = phv_a.id
++JOIN phv_p1 ON phv_p1.id = phv_x.id
++JOIN phv_p2 ON phv_p2.id = phv_p1.id
++JOIN phv_p3 ON phv_p3.id = phv_p2.id
++JOIN phv_p4 ON phv_p4.id = phv_p3.id
++JOIN phv_p5 ON phv_p5.id = phv_p4.id
++JOIN phv_p6 ON phv_p6.id = phv_p5.id
++JOIN phv_p7 ON phv_p7.id = phv_p6.id
++JOIN phv_p8 ON phv_p8.id = phv_p7.id;
++
++-- ---------------------------------------------------------------------------
++-- Queries under LinDP++
++-- ---------------------------------------------------------------------------
++RESET geqo_seed;
++SET geqo = off;
++SET geqo_threshold = 12;
++SET lindp.enabled = on;
++
++-- Query 3 first (uses default lindp.min_relations = 12 and lindp.seeds = 10):
++EXPLAIN (COSTS OFF)
++SELECT phv_x.id, ss.v
++FROM phv_x
++LEFT JOIN
++	(phv_a CROSS JOIN LATERAL
++		(SELECT coalesce(phv_b.x, phv_c.y, phv_a.x) AS v
++		 FROM phv_b JOIN phv_c ON phv_b.id = phv_c.id) ss)
++ON phv_x.id = phv_a.id
++JOIN phv_p1 ON phv_p1.id = phv_x.id
++JOIN phv_p2 ON phv_p2.id = phv_p1.id
++JOIN phv_p3 ON phv_p3.id = phv_p2.id
++JOIN phv_p4 ON phv_p4.id = phv_p3.id
++JOIN phv_p5 ON phv_p5.id = phv_p4.id
++JOIN phv_p6 ON phv_p6.id = phv_p5.id
++JOIN phv_p7 ON phv_p7.id = phv_p6.id
++JOIN phv_p8 ON phv_p8.id = phv_p7.id;
++
++-- Query 1 (4-table minimal reproducer, with lindp.min_relations = 2 and all seeds):
++SET lindp.min_relations = 2;
++SET lindp.seeds = 0;
++
++EXPLAIN (COSTS OFF)
++SELECT phv_x.id, ss.v
++FROM phv_x
++LEFT JOIN
++	(phv_a CROSS JOIN LATERAL
++		(SELECT coalesce(phv_b.x, phv_c.y, phv_a.x) AS v
++		 FROM phv_b JOIN phv_c ON phv_b.id = phv_c.id) ss)
++ON phv_x.id = phv_a.id;
++
++SELECT count(*), count(ss.v), sum(ss.v)
++FROM phv_x
++LEFT JOIN
++	(phv_a CROSS JOIN LATERAL
++		(SELECT coalesce(phv_b.x, phv_c.y, phv_a.x) AS v
++		 FROM phv_b JOIN phv_c ON phv_b.id = phv_c.id) ss)
++ON phv_x.id = phv_a.id;
++
++-- Query 2 (4-table FROM-less LATERAL with reduced FULL JOIN):
++EXPLAIN (COSTS OFF)
++SELECT s2.v0
++FROM phv_x r1
++LEFT JOIN
++	((phv_a r3
++	  FULL JOIN (SELECT 3 AS v0 FROM phv_b r5, phv_c r7 WHERE r5.id = r7.y) s1
++	  ON r3.y = s1.v0)
++	 JOIN LATERAL (SELECT coalesce(r1.x, 2) AS v0, s1.v0 AS v1) s2
++	 ON r3.y = s2.v1)
++ON r1.id = r3.y
++WHERE r3.id = 1;
++
++SELECT count(*), count(s2.v0), sum(s2.v0)
++FROM phv_x r1
++LEFT JOIN
++	((phv_a r3
++	  FULL JOIN (SELECT 3 AS v0 FROM phv_b r5, phv_c r7 WHERE r5.id = r7.y) s1
++	  ON r3.y = s1.v0)
++	 JOIN LATERAL (SELECT coalesce(r1.x, 2) AS v0, s1.v0 AS v1) s2
++	 ON r3.y = s2.v1)
++ON r1.id = r3.y
++WHERE r3.id = 1;
++
++-- Verify results match standard join search
++SET lindp.enabled = off;
++
++SELECT count(*), count(ss.v), sum(ss.v)
++FROM phv_x
++LEFT JOIN
++	(phv_a CROSS JOIN LATERAL
++		(SELECT coalesce(phv_b.x, phv_c.y, phv_a.x) AS v
++		 FROM phv_b JOIN phv_c ON phv_b.id = phv_c.id) ss)
++ON phv_x.id = phv_a.id;
++
++SELECT count(*), count(s2.v0), sum(s2.v0)
++FROM phv_x r1
++LEFT JOIN
++	((phv_a r3
++	  FULL JOIN (SELECT 3 AS v0 FROM phv_b r5, phv_c r7 WHERE r5.id = r7.y) s1
++	  ON r3.y = s1.v0)
++	 JOIN LATERAL (SELECT coalesce(r1.x, 2) AS v0, s1.v0 AS v1) s2
++	 ON r3.y = s2.v1)
++ON r1.id = r3.y
++WHERE r3.id = 1;
++
++DROP TABLE phv_x, phv_a, phv_b, phv_c,
++	phv_p1, phv_p2, phv_p3, phv_p4, phv_p5, phv_p6, phv_p7, phv_p8 CASCADE;
+-- 
+2.47.3
+

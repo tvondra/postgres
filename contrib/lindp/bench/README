@@ -20,10 +20,10 @@ For example, to plan 100 queries joining 12 relations each:
 
 The schema (and the data) and the queries are determined by the seed and the
 number of relations (and the --min-rows, --max-rows, --full-joins,
---no-complex-clauses, --no-semijoin, --no-antijoin, --sparse and --dense
-options), and do not depend on the Python version.  Query K is the same no
-matter how many queries are generated, so a run with more queries extends a
-run with fewer queries.
+--no-complex-clauses, --no-semijoin, --no-antijoin, --no-correlated,
+--no-composite, --sparse and --dense options), and do not depend on the
+Python version.  Query K is the same no matter how many queries are
+generated, so a run with more queries extends a run with fewer queries.
 
 The tool requires Python 3.8 or later and psycopg2 (only --dry-run works
 without psycopg2).  The -h, -p, -U and -d options are passed to libpq (as in
@@ -61,6 +61,13 @@ Options:
     --no-antijoin
                 do not generate anti joins (NOT EXISTS sublinks are EXISTS
                 instead)
+    --no-correlated
+                do not generate correlated IN and ANY sublinks (only the
+                compared expressions reference the relations outside the
+                subquery)
+    --no-composite
+                do not generate composite IN and ANY sublinks (compare a
+                single expression, not (a.x, b.y) IN ...)
     --sparse    generate only sparse joins, each relation joined to a few
                 other relations (by default, both sparse and dense joins are
                 generated)
@@ -159,9 +166,10 @@ query are random:
     (a LATERAL derived table is then sometimes correlated only by v, with
     no WHERE clause); v is referenced in the target list, and in join
     clauses in WHERE
-  - EXISTS, NOT EXISTS and IN sublinks, in WHERE and in ON clauses (pulled up
-    as semi and anti joins), with subqueries joining one or more relations,
-    and sublinks nested in them (see below)
+  - EXISTS, NOT EXISTS, IN and ANY sublinks (composite and correlated IN
+    too), in WHERE and in ON clauses (pulled up as semi and anti joins), with
+    subqueries joining one or more relations, and sublinks nested in them
+    (see below)
   - a random number of join clauses: foreign key joins, joins on the id
     columns (equivalence classes of many relations), equalities, expressions
     (also of both relations on one side, a.x + b.z = b.y), inequalities, OR
@@ -187,8 +195,7 @@ in the FROM clause), and may contain other sublinks, in its WHERE clause or
 in the ON clauses of its joins, nested to any depth.  E.g. NOT EXISTS with
 an EXISTS in its subquery becomes an anti join with a semi join on its right
 side.  EXISTS and NOT EXISTS sublinks are correlated by join clauses in the
-WHERE clauses of their subqueries, IN sublinks only by the outer expression
-(the subquery is not correlated).  A nested sublink references only the
+WHERE clauses of their subqueries.  A nested sublink references only the
 relations of the subquery it's nested in (the planner would not pull up a
 sublink referencing relations of both, and so it would be planned as a
 separate join problem).  The WHERE clause of a subquery also references the
@@ -201,22 +208,40 @@ are the same otherwise, except that with --no-semijoin, the random choices
 following an IN sublink differ), and with both options, there are no
 sublinks.
 
+IN sublinks compare one or more expressions of the relations outside the
+subquery to the columns it returns.  A composite IN compares expressions of
+different relations (when possible), e.g. (t1.a, t2.b) IN (SELECT t3.c, t3.d
+FROM t3), and the planner may then unique-ify the subquery and join it to
+some of them before the semi join has its whole left side (e.g. t3 to t1,
+and the result to t2).  The returned columns are random (preferably foreign
+key joins), or one of them is the primary key (a subquery of one relation is
+then unique, and the planner turns the semi join into an inner join), or all
+of them have many duplicates (few distinct values).  Some IN sublinks use
+another operator than equality, e.g. t1.a < ANY (SELECT t3.c FROM t3), with
+which the planner can't unique-ify the subquery.  Some IN sublinks are also
+correlated, like EXISTS, except for those with sublinks nested in the WHERE
+clause (the planner would put the correlation below the semi or anti join,
+and so it would not pull up the subquery).  With --no-composite, the IN
+sublinks compare a single expression, with --no-correlated, they are not
+correlated (the queries are the same otherwise, except that derived tables
+may expose fewer columns).
+
 The joins of a query are either sparse or dense (by default, both kinds of
 queries are generated, --sparse or --dense generates only one kind).  In
 sparse queries, each relation is joined to a few other relations, by the
 clauses connecting the two sides of each join, and a few extra join clauses.
 Dense queries are close to a clique: there are no cross joins, an extra join
 clause is added for most of the pairs of relations not joined yet, and EXISTS
-and NOT EXISTS sublinks are correlated with many relations.  The extra join
-clauses and the sublink correlations of dense queries reference relations on
-the nullable side of an outer join non-strictly, coalesce(a.x, constant), so
-that the planner does not reduce the outer join (sparse queries mostly have
-no such extra join clauses).  The density of each query is chosen separately
-from the other random choices, so a query generated with neither option is
-the same as the query generated with the option matching its density.  Note
-that the standard join search needs a lot of time and memory to plan dense
-queries of many relations (with 12 relations, it may take tens of seconds and
-gigabytes of memory).
+and NOT EXISTS sublinks (and the correlated IN sublinks) are correlated with
+many relations.  The extra join clauses and the sublink correlations of dense
+queries reference relations on the nullable side of an outer join
+non-strictly, coalesce(a.x, constant), so that the planner does not reduce
+the outer join (sparse queries mostly have no such extra join clauses).  The
+density of each query is chosen separately from the other random choices, so
+a query generated with neither option is the same as the query generated
+with the option matching its density.  Note that the standard join search
+needs a lot of time and memory to plan dense queries of many relations (with
+12 relations, it may take tens of seconds and gigabytes of memory).
 
 FULL joins are generated only with --full-joins, because the planner plans
 the two sides of each FULL join as separate join problems, and the FULL join
@@ -303,7 +328,7 @@ The CSV file has a row for each query, with the columns:
                                 the joins in sublinks)
     lateral                     number of LATERAL subqueries and functions
     functions                   number of functions in FROM
-    semi_joins, anti_joins      number of (NOT) EXISTS / IN sublinks
+    semi_joins, anti_joins      number of (NOT) EXISTS / IN / ANY sublinks
                                 (including the nested ones)
     derived                     number of subqueries wrapping joins
     wrappers                    number of subqueries wrapping a table

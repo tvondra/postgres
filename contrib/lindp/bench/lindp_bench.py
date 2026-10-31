@@ -16,6 +16,7 @@
 
 import argparse
 import collections
+import contextlib
 import csv
 import datetime
 import hashlib
@@ -408,6 +409,8 @@ class SemiBlock:
     """
     An EXISTS, NOT EXISTS or IN sublink (pulled up as semi/anti join), with
     a join tree of its relations, and possibly other sublinks nested in it.
+    An IN sublink may compare multiple expressions, (a.x, b.y) IN (SELECT
+    c.x, c.y ...), and use another operator, a.x < ANY (SELECT c.x ...).
     """
 
     def __init__(self, kind, rels, parent):
@@ -417,9 +420,9 @@ class SemiBlock:
         self.nested = []            # SemiBlocks nested in it
         self.tree = None            # join tree of the relations
         self.quals = []             # WHERE (quals and nested SemiBlocks)
-        self.in_expr = None         # outer expression of IN
-        self.in_rel = None          # relation and column returned for IN
-        self.in_col = None
+        self.in_exprs = []          # outer expressions of IN
+        self.in_targets = []        # (relation, column) returned for IN
+        self.in_op = '='            # operator of IN (= ANY), or of ANY
 
 
 JOIN_KEYWORDS = {'inner': 'JOIN', 'left': 'LEFT JOIN', 'right': 'RIGHT JOIN',
@@ -471,16 +474,22 @@ class QueryGenerator:
     tree of inner, left, right and cross joins (with join clauses as above),
     and may have other sublinks nested in it, in its WHERE clause or in the
     ON clauses of its joins (e.g. an anti join with a semi join on its right
-    side).  The sublinks are correlated in the WHERE clauses of their
-    subqueries (IN sublinks are not correlated, only the outer expression
-    references the query), and a sublink nested in a subquery references
-    only the relations of that subquery (the planner would not pull it up
-    otherwise).  The WHERE clause of a subquery references the nullable side
-    of each outer join in it, when it's a single relation, by a non-strict
-    join clause, so that the planner does not remove the join (the target
-    list of the query does that for the FROM clause).  Without semijoins,
-    the EXISTS and IN sublinks are NOT EXISTS, without antijoins, the NOT
-    EXISTS sublinks are EXISTS, and without both, there are no sublinks.
+    side).  The EXISTS and NOT EXISTS sublinks are correlated in the WHERE
+    clauses of their subqueries, and a sublink nested in a subquery
+    references only the relations of that subquery (the planner would not
+    pull it up otherwise).  The IN sublinks compare one or more expressions
+    of the relations outside to columns of the subquery, (a.x, b.y) IN
+    (SELECT c.x, c.y ...), by equality or by another operator, a.x < ANY
+    (SELECT c.x ...), the columns may be unique or have many duplicates, and
+    some of the subqueries are correlated too (see in_sublink).  The WHERE
+    clause of a subquery references the nullable side of each outer join in
+    it, when it's a single relation, by a non-strict join clause, so that
+    the planner does not remove the join (the target list of the query does
+    that for the FROM clause).  Without semijoins, the EXISTS and IN
+    sublinks are NOT EXISTS, without antijoins, the NOT EXISTS sublinks are
+    EXISTS, and without both, there are no sublinks.  Without correlated,
+    the IN sublinks are not correlated, and without composite, they compare
+    a single expression.
 
     The joins of a query are sparse or dense (density, chosen randomly if
     None).  In sparse queries, each relation is joined to a few other
@@ -536,7 +545,7 @@ class QueryGenerator:
 
     def __init__(self, schema, seed, nrels, num, full_joins=False,
                  complex_clauses=True, density=None, semijoins=True,
-                 antijoins=True):
+                 antijoins=True, correlated=True, composite=True):
         self.schema = schema
         self.nrels = nrels
         self.num = num
@@ -544,11 +553,14 @@ class QueryGenerator:
         self.complex_clauses = complex_clauses
         self.semijoins = semijoins
         self.antijoins = antijoins
+        self.correlated_in = correlated
+        self.composite_in = composite
+        self.rng_key = 'lindp-bench/%d/%d/query/%d' % (seed, nrels, num)
         if density is None:
-            density = Random('lindp-bench/%d/%d/query/%d/density'
-                             % (seed, nrels, num)).choice(['sparse', 'dense'])
+            density = Random('%s/density' % self.rng_key).choice(['sparse',
+                                                                  'dense'])
         self.density = density
-        self.rng = Random('lindp-bench/%d/%d/query/%d' % (seed, nrels, num))
+        self.rng = Random(self.rng_key)
         self.items = []             # roots of the FROM items
         self.joins = []
         self.block_joins = []       # joins in the subqueries of sublinks
@@ -1739,26 +1751,32 @@ class QueryGenerator:
         """
         Sublinks pulled up as semi and anti joins: the join trees of their
         subqueries (with join clauses as for the FROM clause), where to put
-        them (see place_block), and the correlation in the WHERE clauses of
-        the subqueries (IN sublinks are not correlated, the outer expression
-        references the relations outside instead).  Strict references to the
-        nullable side of an outer join within the subquery (or below the
-        place the sublink is pulled up to) would reduce it, so the sublinks
-        reference such relations only occasionally (non-strictly in dense
-        queries, as the extra join clauses).  See keep_nullable for the
-        other references to relations on the nullable side of outer joins.
+        them (see place_block), and once they're all in place, the
+        correlation in the WHERE clauses of the subqueries (see correlate),
+        and the comparison of the IN sublinks (see in_sublink).  Strict
+        references to the nullable side of an outer join within the subquery
+        (or below the place the sublink is pulled up to) would reduce it, so
+        the sublinks reference such relations only occasionally (non-strictly
+        in dense queries, as the extra join clauses).  See keep_nullable for
+        the other references to relations on the nullable side of outer
+        joins.
         """
-        rng = self.rng
         self.split_blocks(list(self.semi_rels), None)
+        places = []
         for block in self.blocks:
             joins = []
             block.tree = self.build_tree(block.rels, joins, True)
             self.block_joins.extend(joins)
             self.connect_joins(joins)
             self.add_extra_clauses(block.rels)
-
             host, scope, root = self.place_block(block)
             host.append(block)
+            places.append((scope, root))
+
+        for i, block in enumerate(self.blocks):
+            scope, root = places[i]
+            # the sublinks nested in WHERE go after the other quals
+            sublinks, block.quals = block.quals, []
             avail = self.from_rels if root is None else self.rels_of(root)
             avail = self.prefer_nonnullable(avail, root)
             inner = self.prefer_nonnullable(block.rels, block.tree)
@@ -1769,43 +1787,176 @@ class QueryGenerator:
                     ref, lambda r, block=block, root=root:
                     self.nullable_within(
                         r, block.tree if r.block is block else root))
-
             if block.kind == 'in':
-                a = block.in_rel = rng.choice(inner)
-                outer = rng.choice(avail)
-                oref = self.merged_refs(ref, [(outer, root)])
-                self.nclauses += 1
-                self.begin_clause(a, outer)
-                fks = [c for c in outer.table.fks() if c.ref is a.table]
-                ifks = [c for c in a.table.fks() if c.ref is outer.table]
-                if fks and rng.random() < self.p['fk']:
-                    block.in_expr = oref(outer, rng.choice(fks).name)
-                    block.in_col = 'id'
-                elif ifks and rng.random() < self.p['fk']:
-                    block.in_expr = oref(outer, 'id')
-                    block.in_col = rng.choice(ifks).name
-                else:
-                    block.in_expr = oref(outer,
-                                         rng.choice(outer.cols()).name)
-                    block.in_col = rng.choice(a.cols()).name
-                self.end_clause()
+                self.in_sublink(block, i, avail, inner, ref, root, sublinks)
             else:
-                # correlation (with each relation, for dense joins), possibly
-                # a complex clause, referencing a third relation of the
-                # subquery and a fourth relation outside
-                corr = [(a, b) for a in block.rels for b in avail
-                        if self.p['dense'] and rng.random() < self.p['dense']]
-                for i in range(len(corr) or (1 if rng.random() < 0.7 else 2)):
-                    if corr:
-                        a, b = corr[i]
-                    else:
-                        a, b = rng.choice(inner), rng.choice(avail)
-                    third = self.third_rel(block.rels, (a,), True, block.tree)
-                    fourth = self.third_rel(avail, (b,), True, root)
-                    oref = self.merged_refs(ref, [(b, root), (fourth, root)])
-                    block.quals.append(self.join_clause(a, b, oref, third,
-                                                        fourth))
+                self.correlate(block, avail, inner, ref, root)
             self.keep_nullable(block)
+            block.quals.extend(sublinks)
+
+    def correlate(self, block, avail, inner, ref, root):
+        """
+        Correlation of the sublink, join clauses in the WHERE clause of its
+        subquery between its relations (preferably inner) and the relations
+        outside (avail): one or two clauses, or a clause for most pairs of
+        the relations, for dense joins.  A clause may be complex, referencing
+        a third relation of the subquery and a fourth relation outside.
+        """
+        rng = self.rng
+        corr = [(a, b) for a in block.rels for b in avail
+                if self.p['dense'] and rng.random() < self.p['dense']]
+        for i in range(len(corr) or (1 if rng.random() < 0.7 else 2)):
+            if corr:
+                a, b = corr[i]
+            else:
+                a, b = rng.choice(inner), rng.choice(avail)
+            third = self.third_rel(block.rels, (a,), True, block.tree)
+            fourth = self.third_rel(avail, (b,), True, root)
+            oref = self.merged_refs(ref, [(b, root), (fourth, root)])
+            block.quals.append(self.join_clause(a, b, oref, third, fourth))
+
+    def in_sublink(self, block, index, avail, inner, ref, root, sublinks):
+        """
+        The comparison of the IN sublink: expressions of the relations
+        outside (avail), compared to columns of the relations of the
+        subquery (preferably inner), by = (IN, the same as = ANY), or by
+        another operator, a.x < ANY (SELECT c.x ...), with which the planner
+        can't unique-ify the subquery.  A composite IN compares multiple
+        expressions, preferably of different relations, (a.x, b.y) IN
+        (SELECT c.x, c.y ...), and the planner may then join the unique-ified
+        subquery to some of them (e.g. to a, and the result to b), before
+        the semi join has all its left side.  The columns of the subquery
+        are random (preferably joined to the expressions by a foreign key),
+        or one of them is the primary key (with a single relation, the
+        subquery is then unique, and the planner may turn the semi join into
+        an inner join), or all have many duplicates (few distinct values).
+        The subqueries of some IN sublinks are correlated (see correlate),
+        but not those with sublinks in WHERE (sublinks), because
+        pull_up_sublinks would put the correlation below a semi or anti join,
+        and the planner would not pull up the subquery then.  Without
+        composite, the IN sublinks compare a single expression, without
+        correlated, they're not correlated.  The other expressions and the
+        correlation are generated using separate random number generators,
+        so that the queries are the same otherwise.
+        """
+        rng = self.rng
+        x = rng.random()
+        ncols = 1 if x < 0.6 else 2 if x < 0.9 else 3
+        if rng.random() < 0.2:
+            block.in_op = rng.choice(['<', '<=', '>', '>=', '<>'])
+        flavor = rng.choice([None, None, 'unique', 'dup'])
+        correlate = rng.random() < 0.4
+        used = []
+        self.in_column(block, avail, inner, ref, root, flavor, used)
+        if self.composite_in and ncols > 1:
+            with self.side_rng('in/%d/composite' % index):
+                for _ in range(ncols - 1):
+                    self.in_column(block, avail, inner, ref, root, flavor,
+                                   used)
+        if self.correlated_in and correlate and not sublinks:
+            with self.side_rng('in/%d/correlation' % index):
+                self.correlate(block, avail, inner, ref, root)
+
+    def in_column(self, block, avail, inner, ref, root, flavor, used):
+        """
+        An expression compared by the IN sublink (of a relation outside not
+        used by the other expressions, if possible), and the column of a
+        relation of the subquery returned for it (preferably not returned
+        for the other expressions): a foreign key join (in either direction)
+        or random columns, with flavor 'unique' the primary key (for the
+        first expression), with 'dup' a column with many duplicates (and a
+        matching column outside, see matching).
+        """
+        rng = self.rng
+        first = not block.in_targets
+        if first and flavor == 'unique':
+            a = rng.choice([r for r in inner if r.table.pk] or inner)
+        else:
+            a = rng.choice(inner)
+        outer = rng.choice([r for r in avail if r not in used] or avail)
+        used.append(outer)
+        oref = self.merged_refs(ref, [(outer, root)])
+        self.nclauses += 1
+        self.begin_clause(a, outer)
+        taken = [c for r, c in block.in_targets if r is a]
+        col = None
+        if first and flavor == 'unique' and a.table.pk:
+            col = a.table.columns[0]
+        elif flavor == 'dup':
+            cols = self.dup_cols(a)
+            col = rng.choice([c for c in cols if c.name not in taken] or cols)
+        if col is not None:
+            y = col.name
+            match = self.matching(outer, a, col)
+            if match and rng.random() < self.p['fk']:
+                x = rng.choice(match)
+            else:
+                x = rng.choice(outer.cols()).name
+        else:
+            fks = [c for c in outer.table.fks()
+                   if c.ref is a.table and 'id' not in taken]
+            ifks = [c for c in a.table.fks()
+                    if c.ref is outer.table and c.name not in taken]
+            if fks and rng.random() < self.p['fk']:
+                x, y = rng.choice(fks).name, 'id'
+            elif ifks and rng.random() < self.p['fk']:
+                x, y = 'id', rng.choice(ifks).name
+            else:
+                x = rng.choice(outer.cols()).name
+                y = rng.choice([c for c in a.cols() if c.name not in taken]
+                               or a.cols()).name
+        block.in_exprs.append(oref(outer, x))
+        block.in_targets.append((a, y))
+        self.end_clause()
+
+    @staticmethod
+    def dup_cols(rel):
+        """
+        Columns of the relation with many duplicates (at least ten rows per
+        distinct value), or else those with the fewest distinct values.
+        """
+        t = rel.table
+
+        def ndistinct(c):
+            if c.kind == 'id' and t.pk:
+                return t.rows
+            return min(c.hi - c.lo + 1, t.rows)
+
+        cols = [c for c in t.columns if 10 * ndistinct(c) <= t.rows]
+        if not cols:
+            least = min(ndistinct(c) for c in t.columns)
+            cols = [c for c in t.columns if ndistinct(c) == least]
+        return cols
+
+    @staticmethod
+    def matching(outer, a, col):
+        """
+        Columns of the outer relation matching the column of relation a, the
+        foreign keys referencing the same table (or the table of a, for its
+        id), and the id of the table referenced by col.
+        """
+        if col.kind == 'id':
+            return [c.name for c in outer.table.fks() if c.ref is a.table]
+        if col.kind != 'fk':
+            return []
+        names = [c.name for c in outer.table.fks() if c.ref is col.ref]
+        if outer.table is col.ref:
+            names.append('id')
+        return names
+
+    @contextlib.contextmanager
+    def side_rng(self, name):
+        """
+        Make the choices within the block using a separate random number
+        generator, so that the other choices are the same no matter whether
+        these choices are made.
+        """
+        saved = self.rng
+        self.rng = Random('%s/%s' % (self.rng_key, name))
+        try:
+            yield
+        finally:
+            self.rng = saved
 
     def keep_nullable(self, block):
         """
@@ -2016,8 +2167,15 @@ class QueryGenerator:
         a FROM list (see from_items).
         """
         if block.kind == 'in':
-            head = '%s IN (' % block.in_expr
-            target = '%s.%s' % (block.in_rel.alias, block.in_col)
+            lhs = ', '.join(block.in_exprs)
+            if len(block.in_exprs) > 1:
+                lhs = '(%s)' % lhs
+            if block.in_op == '=':
+                head = '%s IN (' % lhs
+            else:
+                head = '%s %s ANY (' % (lhs, block.in_op)
+            target = ', '.join('%s.%s' % (r.alias, c)
+                               for r, c in block.in_targets)
         else:
             head = '%s (' % block.kind.upper()
             target = '1'
@@ -2146,10 +2304,10 @@ class QueryGenerator:
 
 def generate_query(schema, seed, nrels, num, full_joins=False,
                    complex_clauses=True, density=None, semijoins=True,
-                   antijoins=True):
+                   antijoins=True, correlated=True, composite=True):
     return QueryGenerator(schema, seed, nrels, num, full_joins,
                           complex_clauses, density, semijoins,
-                          antijoins).generate()
+                          antijoins, correlated, composite).generate()
 
 
 # ---------------------------------------------------------------------------
@@ -2769,13 +2927,15 @@ def prepare_schema(session, schema, setup, fingerprint, args):
 
 
 def description(args):
-    return 'seed %d, %d relations, %d queries%s%s%s%s%s' \
+    return 'seed %d, %d relations, %d queries%s%s%s%s%s%s%s' \
         % (args.seed, args.relations, args.queries,
            ', FULL joins' if args.full_joins else '',
            '' if args.complex_clauses else ', no complex clauses',
            ', %s joins' % args.density if args.density else '',
            '' if args.semijoins else ', no semi joins',
-           '' if args.antijoins else ', no anti joins')
+           '' if args.antijoins else ', no anti joins',
+           '' if args.correlated else ', no correlated IN',
+           '' if args.composite else ', no composite IN')
 
 
 def write_sql_setup(out, schema, setup, fingerprint, settings):
@@ -2885,7 +3045,8 @@ def run_queries(args, session, schema, writer, output, sqlfile, summary,
     for num in range(1, args.queries + 1):
         query = generate_query(schema, args.seed, args.relations, num,
                                args.full_joins, args.complex_clauses,
-                               args.density, args.semijoins, args.antijoins)
+                               args.density, args.semijoins, args.antijoins,
+                               args.correlated, args.composite)
         if sqlfile is not None:
             write_sql_query(sqlfile, query)
         session.note('query %d/%d' % (num, args.queries))
@@ -3092,6 +3253,14 @@ def parse_args(argv):
     g.add_argument('--no-antijoin', dest='antijoins', action='store_false',
                    help='do not generate anti joins (NOT EXISTS sublinks '
                    'are EXISTS instead)')
+    g.add_argument('--no-correlated', dest='correlated',
+                   action='store_false',
+                   help='do not generate correlated IN and ANY sublinks '
+                   '(only the compared expressions reference the relations '
+                   'outside the subquery)')
+    g.add_argument('--no-composite', dest='composite', action='store_false',
+                   help='do not generate composite IN and ANY sublinks '
+                   '(compare a single expression, not (a.x, b.y) IN ...)')
     m = g.add_mutually_exclusive_group()
     m.add_argument('--sparse', dest='density', action='store_const',
                    const='sparse',
@@ -3195,7 +3364,8 @@ def main(argv=None):
                                             num, args.full_joins,
                                             args.complex_clauses,
                                             args.density, args.semijoins,
-                                            args.antijoins))
+                                            args.antijoins, args.correlated,
+                                            args.composite))
     if out is not sys.stdout:
         out.close()
     return 0

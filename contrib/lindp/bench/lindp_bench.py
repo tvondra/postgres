@@ -2281,6 +2281,10 @@ class Session:
 
 PLANNERS = ('standard', 'lindp')
 
+# failures of the planners reproduced with --generate-reproducers (not
+# timeouts)
+REPRODUCED = ('error', 'crash', 'hang')
+
 
 def session_settings(args, schema):
     """
@@ -2333,31 +2337,55 @@ def crash_message(messages):
     return one_line(lines[0] if lines else 'connection lost')
 
 
-def run_statement(session, sql, timeout):
-    """Run a statement, returning (status, Result or error message)."""
+def run_statement(session, sql, timeout, restore=True):
+    """
+    Run a statement, returning (status, Result or error message).  After a
+    crash or a hang, the session is restored, unless restore is false (the
+    caller has to call restore_session then).
+    """
     try:
         r = session.execute(sql, timeout)
     except ConnectionLost as e:
-        session.reconnect()
-        return 'crash', crash_message(e.messages)
+        status, error = 'crash', crash_message(e.messages)
     except Hang:
+        status, error = 'hang', 'no response in %d seconds' % timeout
+    else:
+        if r.ok:
+            return 'ok', r
+        status = 'timeout' if r.sqlstate == '57014' else 'error'
+        return status, one_line('%s: %s' % (r.sqlstate, r.error))
+    if restore:
+        restore_session(session, status)
+    return status, error
+
+
+def restore_session(session, status):
+    """Reconnect after a crash, or recover from a hang."""
+    if status == 'crash':
+        session.reconnect()
+    elif status == 'hang':
         session.recover()
-        return 'hang', 'no response in %d seconds' % timeout
-    if r.ok:
-        return 'ok', r
-    status = 'timeout' if r.sqlstate == '57014' else 'error'
-    return status, one_line('%s: %s' % (r.sqlstate, r.error))
+
+
+def planner_sql(planner):
+    """The statement selecting the planner."""
+    return 'SET lindp.enabled = %s' % ('on' if planner == 'lindp' else 'off')
+
+
+def explain_sql(query):
+    return 'EXPLAIN (FORMAT JSON, SUMMARY ON)\n' + query.sql
 
 
 def plan_query(session, query, planner, watchdog):
-    """Plan the query with one of the planners, return the results."""
+    """
+    Plan the query with one of the planners, return the results.  After a
+    crash or a hang, the caller has to restore the session (restore_session).
+    """
     res = {'status': 'ok', 'cost': None, 'rows': None, 'ms': None,
            'error': ''}
-    session.check_reconnect('SET lindp.enabled = %s'
-                            % ('on' if planner == 'lindp' else 'off'),
-                            watchdog)
-    status, r = run_statement(session, 'EXPLAIN (FORMAT JSON, SUMMARY ON)\n'
-                              + query.sql, watchdog)
+    session.check_reconnect(planner_sql(planner), watchdog)
+    status, r = run_statement(session, explain_sql(query), watchdog,
+                              restore=False)
     if status != 'ok':
         res['status'], res['error'] = status, r
         return res
@@ -2419,8 +2447,9 @@ def cost_ratio(std, lin):
 
 
 class Summary:
-    def __init__(self, args):
+    def __init__(self, args, reproducers):
         self.args = args
+        self.reproducers = reproducers  # Reproducers (or None)
         self.results = []           # (std, lin, join_problems)
 
     def add(self, std, lin, problems):
@@ -2468,6 +2497,11 @@ class Summary:
             if failures:
                 out.append('  %s failures: %s' % (planner, ', '.join(
                     '%s %d' % (k, failures[k]) for k in sorted(failures))))
+        if self.reproducers is not None and self.reproducers.files:
+            files = self.reproducers.files
+            out.append('  reproducers: %d (%s)'
+                       % (len(files), files[0] if len(files) == 1
+                          else '%s .. %s' % (files[0], files[-1])))
         if args.verify:
             verified = [p for _, _, p in res if p]
             single = sum(1 for p in verified if p == str(args.relations))
@@ -2532,8 +2566,8 @@ def description(args):
            ', %s joins' % args.density if args.density else '')
 
 
-def write_sql_header(out, args, schema, setup, fingerprint, settings):
-    out.write('-- lindp_bench: %s\n\n' % description(args))
+def write_sql_setup(out, schema, setup, fingerprint, settings):
+    """The statements creating the schema, loading lindp, and the settings."""
     out.write('DROP SCHEMA IF EXISTS %s CASCADE;\n' % schema.name)
     for sql in setup + [comment_sql(schema, fingerprint)]:
         out.write('%s;\n' % sql)
@@ -2541,6 +2575,11 @@ def write_sql_header(out, args, schema, setup, fingerprint, settings):
     for sql in settings:
         out.write('%s;\n' % sql)
     out.write('\n')
+
+
+def write_sql_header(out, args, schema, setup, fingerprint, settings):
+    out.write('-- lindp_bench: %s\n\n' % description(args))
+    write_sql_setup(out, schema, setup, fingerprint, settings)
     out.flush()
 
 
@@ -2549,7 +2588,68 @@ def write_sql_query(out, query):
     out.flush()
 
 
-def progress_line(args, num, std, lin):
+class Reproducers:
+    """
+    Standalone SQL scripts reproducing the failed queries (with
+    --generate-reproducers), in the current directory.  The scripts are
+    named TIMESTAMP-SEQ.sql, with the start of the run (seconds since the
+    epoch) and a sequential number, skipping existing files.
+    """
+
+    def __init__(self, args, schema, setup, fingerprint, settings):
+        self.args = args
+        self.schema = schema
+        self.setup = setup
+        self.fingerprint = fingerprint
+        self.settings = settings
+        self.timestamp = int(time.time())
+        self.seq = 0
+        self.files = []             # names of the scripts written
+        self.query = None           # number of the query of the last script
+
+    def create(self):
+        """Create the next (empty) script, never overwriting a file."""
+        while True:
+            self.seq += 1
+            name = '%d-%d.sql' % (self.timestamp, self.seq)
+            try:
+                open(name, 'x').close()
+                return name
+            except FileExistsError:
+                pass
+
+    def add(self, query, planner, res):
+        """
+        Write the script for a failure of the planner, creating the schema,
+        setting the settings and planning the query with the planner (when
+        both planners fail, the second one is added to the script of the
+        first one).  Returns the name of the script.
+        """
+        new = self.query != query.num
+        if new:
+            self.files.append(self.create())
+            self.query = query.num
+        with open(self.files[-1], 'a') as out:
+            if new:
+                out.write('-- lindp_bench reproducer: query %d (%s)\n'
+                          '--\n'
+                          '-- Creates the schema (dropping it first), loads '
+                          'lindp, sets the benchmark\n'
+                          '-- settings, and plans the query with each '
+                          'planner that failed.\n\n'
+                          % (query.num, description(self.args)))
+                write_sql_setup(out, self.schema, self.setup,
+                                self.fingerprint, self.settings)
+            out.write('-- %s: %s (%s)\n' % (planner, res['status'],
+                                            timestamp()))
+            if res['error']:
+                out.write('-- %s\n' % res['error'])
+            out.write('%s;\n%s;\n\n' % (planner_sql(planner),
+                                        explain_sql(query)))
+        return self.files[-1]
+
+
+def progress_line(args, num, std, lin, reproducer=None):
     parts = []
     for name, r in (('standard', std), ('lindp', lin)):
         if r['status'] == 'skipped':
@@ -2561,10 +2661,13 @@ def progress_line(args, num, std, lin):
     ratio = cost_ratio(std, lin)
     if ratio is not None:
         parts.append('ratio %.4f' % ratio)
+    if reproducer is not None:
+        parts.append('reproducer %s' % reproducer)
     return 'query %d/%d: %s' % (num, args.queries, ', '.join(parts))
 
 
-def run_queries(args, session, schema, writer, output, sqlfile, summary):
+def run_queries(args, session, schema, writer, output, sqlfile, summary,
+                reproducers):
     watchdog = 2 * args.timeout + 30 if args.timeout > 0 else None
     for num in range(1, args.queries + 1):
         query = generate_query(schema, args.seed, args.relations, num,
@@ -2576,11 +2679,17 @@ def run_queries(args, session, schema, writer, output, sqlfile, summary):
 
         # alternate the order, so that neither planner benefits from caching
         res = {}
+        reproducer = None
         for planner in (PLANNERS if num % 2 else PLANNERS[::-1]):
             if planner == 'standard' and args.lindp_only:
                 res[planner] = skipped_plan()
-            else:
-                res[planner] = plan_query(session, query, planner, watchdog)
+                continue
+            res[planner] = plan_query(session, query, planner, watchdog)
+            # before reconnecting (in case the server does not restart)
+            if (reproducers is not None
+                    and res[planner]['status'] in REPRODUCED):
+                reproducer = reproducers.add(query, planner, res[planner])
+            restore_session(session, res[planner]['status'])
         std, lin = res['standard'], res['lindp']
 
         problems = ''
@@ -2607,7 +2716,7 @@ def run_queries(args, session, schema, writer, output, sqlfile, summary):
         writer.writerow(row)
         output.flush()
         summary.add(std, lin, problems)
-        progress(session, progress_line(args, num, std, lin))
+        progress(session, progress_line(args, num, std, lin, reproducer))
 
 
 def write_log_header(slog, args):
@@ -2626,7 +2735,10 @@ def run(args, schema, setup, fingerprint, settings):
     sqlfile = None
     output = None
     session = Session(args, settings)
-    summary = Summary(args)
+    reproducers = None
+    if args.generate_reproducers:
+        reproducers = Reproducers(args, schema, setup, fingerprint, settings)
+    summary = Summary(args, reproducers)
     failure = None
     interrupted = False
     try:
@@ -2651,7 +2763,8 @@ def run(args, schema, setup, fingerprint, settings):
         writer = csv.DictWriter(output, CSV_FIELDS, lineterminator='\n')
         writer.writeheader()
         output.flush()
-        run_queries(args, session, schema, writer, output, sqlfile, summary)
+        run_queries(args, session, schema, writer, output, sqlfile, summary,
+                    reproducers)
     except KeyboardInterrupt:
         interrupted = True
         failure = 'interrupted'
@@ -2662,7 +2775,7 @@ def run(args, schema, setup, fingerprint, settings):
     except (Fatal, OSError) as e:
         failure = str(e)
 
-    if summary.results:
+    if summary.results or (reproducers is not None and reproducers.files):
         report = summary.report()
         log(report)
         session.note(report)
@@ -2746,6 +2859,10 @@ def parse_args(argv):
                    help='write all the statements executed (schema, '
                    'settings, queries) into the file, with timestamps, '
                    'results and server messages, "-" for stdout')
+    g.add_argument('--generate-reproducers', action='store_true',
+                   help='write a standalone SQL script reproducing each '
+                   'failed query (error, crash or hang) into '
+                   'TIMESTAMP-SEQ.sql in the current directory')
     g.add_argument('--dry-run', action='store_true',
                    help='only write the SQL script (to the --sql file or '
                    'stdout), without connecting to the database')
@@ -2806,6 +2923,8 @@ def parse_args(argv):
     if args.dry_run:
         if args.log is not None:
             p.error('--log cannot be used with --dry-run (use --sql)')
+        if args.generate_reproducers:
+            p.error('--generate-reproducers cannot be used with --dry-run')
         return args
 
     if args.output is None:

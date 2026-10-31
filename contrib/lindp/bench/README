@@ -42,6 +42,10 @@ Options:
     --log FILE  write all the statements executed (schema, settings and
                 queries) into the file, with timestamps, results and server
                 messages, "-" for stdout
+    --generate-reproducers
+                write a standalone SQL script reproducing each failed query
+                (error, crash or hang) into TIMESTAMP-SEQ.sql, in the current
+                directory
     --dry-run   only write the SQL script (into the --sql file, or stdout),
                 without connecting to the database
     --full-joins
@@ -312,6 +316,20 @@ server to restart (it needs restart_after_crash = on), reconnects, and records
 the LOG message as the error.  When the server does not respond in twice the
 timeout (plus 30 seconds), the query is recorded as a hang, and the backend is
 terminated (it terminates only once it checks for interrupts).
+
+With --generate-reproducers, a standalone SQL script reproducing the failure
+is written for each query that failed: with an error (e.g. when the planner
+did not find a plan), a crash or a hang, but not a timeout.  The scripts are
+written into the current directory, named TIMESTAMP-SEQ.sql, with the start
+of the run (seconds since the epoch) and a sequential number (existing files
+are skipped), and are listed in the progress messages and in the summary.
+Each script drops and creates the schema (as in the --sql script), loads
+lindp, sets the benchmark settings (including --seeds and --set), and plans
+the query by the same EXPLAIN with each planner that failed (the comment
+before the EXPLAIN has the error).  The data and the statistics are the same
+as in the benchmark (see Schema and data), but the server configuration is
+not included.  The script is written before reconnecting after a crash, so
+it's not lost when the server does not restart.
 
 The standard join search with geqo = off needs a lot of time and memory for
 large join problems (especially with cartesian products), so the timeout and

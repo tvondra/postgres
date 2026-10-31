@@ -62,6 +62,9 @@ Options:
     --lindp-only
                 plan the queries only with LinDP++, skipping the standard join
                 search (e.g. for join problems too large for it)
+    --geqo      plan the queries with GEQO instead of the standard join search
+                (for join problems of any size), cannot be used with
+                --lindp-only
     --timeout SECS
                 statement_timeout for planning a query (default: 60), 0
                 disables the timeout
@@ -214,7 +217,7 @@ The benchmark sets
     are removed, and the LATERAL subqueries planned separately contain a
     single table), unless the query has FULL joins
   - geqo = off, so that the standard join search is used for any number of
-    relations
+    relations, and with --geqo also geqo_threshold = 2 (see below)
   - lindp.min_relations = 2, so that LinDP++ is used for any join problem
   - enable_self_join_elimination = off, so that the self-joins remain in the
     join problem
@@ -235,6 +238,13 @@ order.  With --lindp-only, each query is planned only once, with LinDP++ (the
 standard_status column is "skipped", and the other standard_* columns and
 cost_ratio are empty).  The planning times are measured by the server, but
 they include planning of the whole query, not just the join search.
+
+With --geqo, geqo is set to on together with lindp.enabled = off (and back to
+off with lindp.enabled = on, so that LinDP++ is not affected), so that the
+join problems are planned by GEQO instead of the standard join search, and
+the standard_* columns are the results of GEQO.  GEQO is deterministic, its
+random choices depend on geqo_seed (which can be changed using --set, like
+the other GEQO parameters).
 
 With --verify, the queries planned successfully by LinDP++ are planned once
 more with client_min_messages = debug1, and the join_problems column lists
@@ -305,14 +315,15 @@ With --log, all the statements executed by the benchmark are written into a
 file, in the order of execution: the statements creating the schema (or, if
 the schema exists already, the generated statements as comments), loading
 lindp and the settings, and for each query the statements setting
-lindp.enabled and the EXPLAIN statements (including those of --verify).  Each
-statement is preceded by a comment with the time and the PID of the backend,
-and followed by comments with the result (ok, or the SQLSTATE of the error,
-and the duration) and the messages from the server (e.g. the errors, and the
-LinDP++ LOG and DEBUG1 messages), but not the EXPLAIN output.  The progress
-messages (even with -q), the reconnections and the summary are in comments
-too.  So the log is an SQL script that psql can replay, except for the
-termination of backends that did not respond (which is commented out).
+lindp.enabled (and geqo, with --geqo) and the EXPLAIN statements (including
+those of --verify).  Each statement is preceded by a comment with the time
+and the PID of the backend, and followed by comments with the result (ok, or
+the SQLSTATE of the error, and the duration) and the messages from the server
+(e.g. the errors, and the LinDP++ LOG and DEBUG1 messages), but not the
+EXPLAIN output.  The progress messages (even with -q), the reconnections and
+the summary are in comments too.  So the log is an SQL script that psql can
+replay, except for the termination of backends that did not respond (which is
+commented out).
 
 Failures do not stop the benchmark.  When LinDP++ fails, it reports a LOG
 message, and then fails an assertion (in assert-enabled builds, which crashes
@@ -329,8 +340,8 @@ written into the current directory, named TIMESTAMP-SEQ.sql, with the start
 of the run (seconds since the epoch) and a sequential number (existing files
 are skipped), and are listed in the progress messages and in the summary.
 Each script drops and creates the schema (as in the --sql script), loads
-lindp, sets the benchmark settings (including --seeds and --set), and plans
-the query by the same EXPLAIN with each planner that failed (the comment
+lindp, sets the benchmark settings (including --seeds, --geqo and --set), and
+plans the query by the same EXPLAIN with each planner that failed (the comment
 before the EXPLAIN has the error).  The data and the statistics are the same
 as in the benchmark (see Schema and data), but the server configuration is
 not included.  The script is written before reconnecting after a crash, so
@@ -341,4 +352,5 @@ large join problems (especially with cartesian products), so the timeout and
 the number of relations need to be set accordingly (e.g. no more than about
 14 - 16 relations on machines with a few GB of memory).  With --lindp-only,
 the standard join search is skipped, so that LinDP++ can be tested with
-larger join problems.
+larger join problems, and with --geqo, it's replaced by GEQO, which can plan
+large join problems too.

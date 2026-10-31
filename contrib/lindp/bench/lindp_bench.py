@@ -2309,11 +2309,13 @@ def session_settings(args, schema):
     """
     Settings for planning the queries.  The collapse limits are increased so
     that each query is planned as a single join problem, and GEQO is disabled
-    so that the standard join search is always the exhaustive DP.  LinDP++ is
-    used for join problems of any size (when enabled).  Self-join elimination
-    is disabled, so that all the relations of queries with self-joins remain
-    in the join problem.  The LinDP++ failures are reported as LOG messages,
-    which are sent to the client too.  lindp.seeds is set only with --seeds.
+    so that the standard join search is always the exhaustive DP (with
+    --geqo, geqo_threshold is 2, and planner_sql enables GEQO instead of the
+    standard join search).  LinDP++ is used for join problems of any size
+    (when enabled).  Self-join elimination is disabled, so that all the
+    relations of queries with self-joins remain in the join problem.  The
+    LinDP++ failures are reported as LOG messages, which are sent to the
+    client too.  lindp.seeds is set only with --seeds.
     """
     limit = max(args.relations, 8)
     stmts = [
@@ -2326,6 +2328,8 @@ def session_settings(args, schema):
         "SET statement_timeout = '%ds'" % args.timeout,
         'SET client_min_messages = log',
     ]
+    if args.geqo:
+        stmts.append('SET geqo_threshold = 2')
     if args.seeds is not None:
         stmts.append('SET lindp.seeds = %d' % args.seeds)
     for name, value in args.set:
@@ -2386,9 +2390,17 @@ def restore_session(session, status):
         session.recover()
 
 
-def planner_sql(planner):
-    """The statement selecting the planner."""
-    return 'SET lindp.enabled = %s' % ('on' if planner == 'lindp' else 'off')
+def planner_sql(args, planner):
+    """
+    The statements selecting the planner.  With --geqo, GEQO is enabled for
+    the standard case (with geqo_threshold = 2, for join problems of any
+    size), and disabled for LinDP++, so that LinDP++ is not affected.
+    """
+    stmts = ['SET lindp.enabled = %s'
+             % ('on' if planner == 'lindp' else 'off')]
+    if args.geqo:
+        stmts.append('SET geqo = %s' % ('off' if planner == 'lindp' else 'on'))
+    return stmts
 
 
 def explain_sql(query):
@@ -2402,7 +2414,8 @@ def plan_query(session, query, planner, watchdog):
     """
     res = {'status': 'ok', 'cost': None, 'rows': None, 'ms': None,
            'error': ''}
-    session.check_reconnect(planner_sql(planner), watchdog)
+    for sql in planner_sql(session.args, planner):
+        session.check_reconnect(sql, watchdog)
     status, r = run_statement(session, explain_sql(query), watchdog,
                               restore=False)
     if status != 'ok':
@@ -2433,7 +2446,8 @@ def verify_query(session, query, watchdog):
     Sizes of the join problems planned by LinDP++, from the DEBUG1 messages
     listing the linearizations (each join problem lists linearization 0).
     """
-    session.check_reconnect('SET lindp.enabled = on', watchdog)
+    for sql in planner_sql(session.args, 'lindp'):
+        session.check_reconnect(sql, watchdog)
     session.check_reconnect('SET client_min_messages = debug1', watchdog)
     status, r = run_statement(session, 'EXPLAIN\n' + query.sql, watchdog)
     if status in ('crash', 'hang'):
@@ -2663,8 +2677,9 @@ class Reproducers:
                                             timestamp()))
             if res['error']:
                 out.write('-- %s\n' % res['error'])
-            out.write('%s;\n%s;\n\n' % (planner_sql(planner),
-                                        explain_sql(query)))
+            for sql in planner_sql(self.args, planner) + [explain_sql(query)]:
+                out.write('%s;\n' % sql)
+            out.write('\n')
         return self.files[-1]
 
 
@@ -2905,6 +2920,10 @@ def parse_args(argv):
                    help='plan the queries only with LinDP++, skipping the '
                    'standard join search (e.g. for join problems too large '
                    'for it)')
+    g.add_argument('--geqo', action='store_true',
+                   help='plan the queries with GEQO instead of the standard '
+                   'join search (for join problems of any size), cannot be '
+                   'used with --lindp-only')
     g.add_argument('--timeout', type=int_arg(0), default=60, metavar='SECS',
                    help='statement_timeout for planning a query, 0 disables '
                    'it (default: 60)')
@@ -2939,6 +2958,8 @@ def parse_args(argv):
                                         else list(argv)))
     if args.min_rows > args.max_rows:
         p.error('--min-rows must not exceed --max-rows')
+    if args.geqo and args.lindp_only:
+        p.error('--geqo cannot be used with --lindp-only')
     if args.dry_run:
         if args.log is not None:
             p.error('--log cannot be used with --dry-run (use --sql)')

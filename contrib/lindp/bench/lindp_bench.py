@@ -332,7 +332,7 @@ class Rel:
         self.pos = 0
         self.kind = 'plain'         # plain, wrapper, lateral, function or semi
         self.flavor = None          # kind of the lateral subquery / function
-        self.leaf = None            # Leaf of the join tree (not for semi)
+        self.leaf = None            # Leaf of the join tree (of the SemiBlock)
         self.block = None           # SemiBlock (semi)
         self.quals = []             # quals of the wrapper / lateral subquery
         self.visible = []           # relations visible to a lateral subquery
@@ -405,15 +405,21 @@ class Values(Node):
 
 
 class SemiBlock:
-    """An EXISTS, NOT EXISTS or IN sublink (pulled up as semi/anti join)."""
+    """
+    An EXISTS, NOT EXISTS or IN sublink (pulled up as semi/anti join), with
+    a join tree of its relations, and possibly other sublinks nested in it.
+    """
 
-    def __init__(self, kind, rels):
+    def __init__(self, kind, rels, parent):
         self.kind = kind            # exists, not exists or in
-        self.rels = rels
-        self.join_qual = None       # join clause between two relations
-        self.quals = []             # WHERE clause (correlation and filters)
+        self.rels = rels            # relations of the subquery
+        self.parent = parent        # SemiBlock it's nested in (or None)
+        self.nested = []            # SemiBlocks nested in it
+        self.tree = None            # join tree of the relations
+        self.quals = []             # WHERE (quals and nested SemiBlocks)
         self.in_expr = None         # outer expression of IN
-        self.in_col = None          # column of the first relation for IN
+        self.in_rel = None          # relation and column returned for IN
+        self.in_col = None
 
 
 JOIN_KEYWORDS = {'inner': 'JOIN', 'left': 'LEFT JOIN', 'right': 'RIGHT JOIN',
@@ -460,6 +466,21 @@ class QueryGenerator:
     relations have an expression of both on one side (a.x + b.z = b.y), and
     the clauses of outer joins may reference the nullable sides of lower
     outer joins on their non-nullable side.
+
+    The subquery of a sublink joins one or more relations, by a random join
+    tree of inner, left, right and cross joins (with join clauses as above),
+    and may have other sublinks nested in it, in its WHERE clause or in the
+    ON clauses of its joins (e.g. an anti join with a semi join on its right
+    side).  The sublinks are correlated in the WHERE clauses of their
+    subqueries (IN sublinks are not correlated, only the outer expression
+    references the query), and a sublink nested in a subquery references
+    only the relations of that subquery (the planner would not pull it up
+    otherwise).  The WHERE clause of a subquery references the nullable side
+    of each outer join in it, when it's a single relation, by a non-strict
+    join clause, so that the planner does not remove the join (the target
+    list of the query does that for the FROM clause).  Without semijoins,
+    the EXISTS and IN sublinks are NOT EXISTS, without antijoins, the NOT
+    EXISTS sublinks are EXISTS, and without both, there are no sublinks.
 
     The joins of a query are sparse or dense (density, chosen randomly if
     None).  In sparse queries, each relation is joined to a few other
@@ -514,12 +535,15 @@ class QueryGenerator:
     """
 
     def __init__(self, schema, seed, nrels, num, full_joins=False,
-                 complex_clauses=True, density=None):
+                 complex_clauses=True, density=None, semijoins=True,
+                 antijoins=True):
         self.schema = schema
         self.nrels = nrels
         self.num = num
         self.full_joins = full_joins
         self.complex_clauses = complex_clauses
+        self.semijoins = semijoins
+        self.antijoins = antijoins
         if density is None:
             density = Random('lindp-bench/%d/%d/query/%d/density'
                              % (seed, nrels, num)).choice(['sparse', 'dense'])
@@ -527,10 +551,11 @@ class QueryGenerator:
         self.rng = Random('lindp-bench/%d/%d/query/%d' % (seed, nrels, num))
         self.items = []             # roots of the FROM items
         self.joins = []
+        self.block_joins = []       # joins in the subqueries of sublinks
         self.derived = []
         self.values = []
         self.where = []             # quals (str) and SemiBlocks
-        self.blocks = []
+        self.blocks = []            # all SemiBlocks (nested ones too)
         self.nclauses = 0
         self.nfilters = 0
         self.pairs = set()          # pairs of relations (pos) joined
@@ -565,13 +590,14 @@ class QueryGenerator:
             # plain inner joins
             p.update(outer=0.0, right=0.0, cross=0.0, lateral=0.0, semi=0.0,
                      wrapper=0.0, derived=0.0, items=0.0, function=0.0,
-                     full=0.0, phv=0.0)
+                     full=0.0, phv=0.0, semi_size=0.0, nest=0.0,
+                     semi_outer=0.0)
         else:
             p.update(outer=rng.choice([0.0, 0.1, 0.3, 0.5]),
                      right=rng.choice([0.0, 0.3, 0.5]),
                      cross=rng.choice([0.0, 0.0, 0.05, 0.15]),
                      lateral=rng.choice([0.0, 0.1, 0.3]),
-                     semi=rng.choice([0.0, 0.1, 0.2]),
+                     semi=rng.choice([0.0, 0.1, 0.2, 0.3, 0.5]),
                      wrapper=rng.choice([0.0, 0.1, 0.3]),
                      derived=rng.choice([0.0, 0.1, 0.3]),
                      items=rng.choice([0.0, 0.2, 0.5]),
@@ -581,6 +607,13 @@ class QueryGenerator:
                          if self.full_joins else 0.0)
             # extra columns of subqueries under outer joins (PlaceHolderVars)
             p['phv'] = rng.choice([0.0, 0.3, 0.6])
+            # subqueries of sublinks: probability of each further relation in
+            # a subquery, of sublinks nested in it, and of its outer joins
+            p['semi_size'] = rng.choice([0.4, 0.6, 0.8])
+            p['nest'] = rng.choice([0.0, 0.5, 0.8])
+            p['semi_outer'] = rng.choice([0.0, 0.3, 0.6])
+        if not self.semijoins and not self.antijoins:
+            p['semi'] = 0.0
         # probability of an extra join clause for each pair of relations
         # (drawn only for dense queries, so that sparse ones are the same)
         p['dense'] = 0.0
@@ -1040,7 +1073,12 @@ class QueryGenerator:
             rels = walk
         return rels
 
-    def build_tree(self, rels):
+    def build_tree(self, rels, joins, block=False):
+        """
+        A random join tree of the relations (of a FROM item, or of the
+        subquery of a sublink, with block), adding its joins to the list.
+        There are no FULL joins in subqueries of sublinks.
+        """
         rng = self.rng
         if len(rels) == 1:
             return Leaf(rels[0])
@@ -1057,19 +1095,20 @@ class QueryGenerator:
         else:
             split = rng.randint(1, len(rels) - 1)
 
-        left = self.build_tree(rels[:split])
-        right = self.build_tree(rels[split:])
+        left = self.build_tree(rels[:split], joins, block)
+        right = self.build_tree(rels[split:], joins, block)
 
         if rng.random() < self.p['cross']:
             kind = 'cross'
-        elif self.p['full'] and rng.random() < self.p['full']:
+        elif not block and self.p['full'] and rng.random() < self.p['full']:
             kind = 'full'
-        elif rng.random() < self.p['outer']:
+        elif rng.random() < (self.p['semi_outer'] if block
+                             else self.p['outer']):
             kind = 'right' if rng.random() < self.p['right'] else 'left'
         else:
             kind = 'inner'
         join = Join(kind, left, right)
-        self.joins.append(join)
+        joins.append(join)
         return join
 
     def wrap_derived(self):
@@ -1401,14 +1440,14 @@ class QueryGenerator:
             self.where.append('%s = %s' % (x, y))
             self.end_clause()
 
-    def connect_joins(self):
+    def connect_joins(self, joins):
         """
         Clauses connecting the two sides of each (non-cross) join, merge- and
         hash-joinable equalities for FULL joins.  Joins of LATERAL items with
         on_true get none (they're joined by the lateral references).
         """
         rng = self.rng
-        for join in self.joins:
+        for join in joins:
             if join.kind == 'cross' or join.on_true:
                 continue
             nclauses = 1
@@ -1479,23 +1518,23 @@ class QueryGenerator:
                                     (fourth, None)])
             self.where.append(self.join_clause(a, b, ref, third, fourth))
 
-    def extra_pairs(self):
+    def extra_pairs(self, rels):
         """
-        Pairs of relations for the extra join clauses: each pair of relations
-        not joined yet with probability p['dense'] (dense joins), or a few
-        random pairs (sparse joins).
+        Pairs of the relations for the extra join clauses: each pair of
+        relations not joined yet with probability p['dense'] (dense joins),
+        or a few random pairs (sparse joins).
         """
         rng = self.rng
         if self.p['dense']:
-            for i, a in enumerate(self.from_rels):
-                for b in self.from_rels[i + 1:]:
+            for i, a in enumerate(rels):
+                for b in rels[i + 1:]:
                     if not self.joined(a, b) and \
                             rng.random() < self.p['dense']:
                         yield a, b
             return
-        for _ in range(sum(1 for _ in self.from_rels
+        for _ in range(sum(1 for _ in rels
                            if rng.random() < self.p['extra'])):
-            a, b = rng.sample(self.from_rels, 2)
+            a, b = rng.sample(rels, 2)
             yield a, b
 
     def reduces(self, rel, join):
@@ -1541,21 +1580,23 @@ class QueryGenerator:
             return None
         return ref
 
-    def add_extra_clauses(self):
+    def add_extra_clauses(self, rels):
         """
-        Join clauses between pairs of relations (cycles), merge- and
-        hash-joinable equalities in the ON clauses of FULL joins.
+        Join clauses between pairs of the relations (cycles), merge- and
+        hash-joinable equalities in the ON clauses of FULL joins.  The
+        relations are those of the FROM clause, or of the subquery of a
+        sublink.
         """
-        if len(self.from_rels) < 2:
+        if len(rels) < 2:
             return
-        for a, b in self.extra_pairs():
+        for a, b in self.extra_pairs(rels):
             join = self.lca(a.leaf, b.leaf)
             if join is None:
                 ref = self.extra_refs(self.refs([]), a, b, None)
                 if ref is None:
                     continue
-                third = self.third_rel(self.from_rels, (a, b), True)
-                fourth = self.third_rel(self.from_rels, (a, b, third), True)
+                third = self.third_rel(rels, (a, b), True)
+                fourth = self.third_rel(rels, (a, b, third), True)
                 self.where.append(self.join_clause(a, b, ref, third, fourth))
                 continue
             if join.kind == 'cross':
@@ -1621,58 +1662,122 @@ class QueryGenerator:
                 ref = self.merged_refs(dref, [(a, d.child)])
                 d.quals.append(self.join_clause(a, other, ref, third, fourth))
 
-    def add_semi_blocks(self):
-        """Sublinks pulled up as semi and anti joins."""
+    def semi_kind(self):
+        """
+        A random kind of sublink, EXISTS or IN (semi join) or NOT EXISTS
+        (anti join).  Without semijoins (antijoins), it's always NOT EXISTS
+        (EXISTS or IN).
+        """
+        kind = self.rng.choice(['exists', 'exists', 'not exists', 'in'])
+        if kind == 'not exists' and not self.antijoins:
+            return 'exists'
+        if kind != 'not exists' and not self.semijoins:
+            return 'not exists'
+        return kind
+
+    def split_blocks(self, rels, parent):
+        """
+        Split the relations into subqueries of sublinks (SemiBlocks), nested
+        in the parent block (if not None).  Each block gets a random number
+        of the relations, and sometimes some of the following relations go
+        to blocks nested in it (at least one relation is then left for them).
+        The blocks are added to self.blocks in preorder (each block before
+        the blocks nested in it).
+        """
         rng = self.rng
-        rels = list(self.semi_rels)
         while rels:
-            size = 2 if len(rels) >= 2 and rng.random() < 0.4 else 1
-            block = SemiBlock(rng.choice(['exists', 'exists', 'not exists',
-                                          'in']), rels[:size])
+            nest = len(rels) >= 2 and rng.random() < self.p['nest']
+            limit = len(rels) - 1 if nest else len(rels)
+            size = 1
+            while size < limit and rng.random() < self.p['semi_size']:
+                size += 1
+            block = SemiBlock(self.semi_kind(), rels[:size], parent)
             rels = rels[size:]
             for r in block.rels:
                 r.block = block
             self.blocks.append(block)
+            if parent is not None:
+                parent.nested.append(block)
+            if nest:
+                n = rng.randint(1, len(rels))
+                self.split_blocks(rels[:n], block)
+                rels = rels[n:]
 
-            # where to put the sublink, and which relations it can reference
-            # (sublinks in ON clauses of FULL joins are not pulled up)
-            joins = [j for j in self.joins if j.kind not in ('cross', 'full')
-                     and self.semi_safe(self.semi_wrapped(j))]
-            derived = [d for d in self.derived if not d.lateral]
-            t = rng.random()
-            if joins and t < 0.25:
+    def place_block(self, block):
+        """
+        Where to put the sublink: the quals to add it to, the derived tables
+        containing them (outermost first), and the subtree the semi or anti
+        join is pulled up above (None for the whole query).  The sublink may
+        reference only relations of the subtree, the planner would not pull
+        it up otherwise.  A top-level sublink goes to the WHERE clause of the
+        query or of a (non-LATERAL) derived table, or to the ON clause of a
+        join (not of a FULL join, the planner would not pull it up).  A
+        nested sublink goes to the WHERE clause of the subquery it's nested
+        in, or to the ON clause of one of its joins.
+        """
+        rng = self.rng
+        t = rng.random()
+        if block.parent is not None:
+            joins = [j for j in self.nodes(block.parent.tree)
+                     if isinstance(j, Join) and j.kind != 'cross']
+            if joins and t < 0.4:
                 join = rng.choice(joins)
-                root = self.semi_wrapped(join)
-                avail = self.rels_of(root)
-                host, scope = join.quals, self.chain(join)
-            elif derived and t < 0.35:
-                d = rng.choice(derived)
-                avail, root = self.rels_of(d.child), d.child
-                host, scope = d.quals, self.chain(d) + [d]
-            else:
-                avail, root = self.from_rels, None
-                host, scope = self.where, []
+                return join.quals, [], self.semi_wrapped(join)
+            return block.parent.quals, [], block.parent.tree
+        joins = [j for j in self.joins if j.kind not in ('cross', 'full')
+                 and self.semi_safe(self.semi_wrapped(j))]
+        derived = [d for d in self.derived if not d.lateral]
+        if joins and t < 0.25:
+            join = rng.choice(joins)
+            return join.quals, self.chain(join), self.semi_wrapped(join)
+        if derived and t < 0.35:
+            d = rng.choice(derived)
+            return d.quals, self.chain(d) + [d], d.child
+        return self.where, [], None
+
+    def add_semi_blocks(self):
+        """
+        Sublinks pulled up as semi and anti joins: the join trees of their
+        subqueries (with join clauses as for the FROM clause), where to put
+        them (see place_block), and the correlation in the WHERE clauses of
+        the subqueries (IN sublinks are not correlated, the outer expression
+        references the relations outside instead).  Strict references to the
+        nullable side of an outer join within the subquery (or below the
+        place the sublink is pulled up to) would reduce it, so the sublinks
+        reference such relations only occasionally (non-strictly in dense
+        queries, as the extra join clauses).  See keep_nullable for the
+        other references to relations on the nullable side of outer joins.
+        """
+        rng = self.rng
+        self.split_blocks(list(self.semi_rels), None)
+        for block in self.blocks:
+            joins = []
+            block.tree = self.build_tree(block.rels, joins, True)
+            self.block_joins.extend(joins)
+            self.connect_joins(joins)
+            self.add_extra_clauses(block.rels)
+
+            host, scope, root = self.place_block(block)
             host.append(block)
+            avail = self.from_rels if root is None else self.rels_of(root)
             avail = self.prefer_nonnullable(avail, root)
+            inner = self.prefer_nonnullable(block.rels, block.tree)
             ref = self.refs(scope)
             if self.p['dense']:
                 # the (many) correlations do not reduce outer joins
                 ref = self.nonstrict_refs(
-                    ref, lambda r: r.kind != 'semi' and
-                    self.nullable_within(r, root))
-
-            if len(block.rels) == 2:
-                block.join_qual = self.join_clause(block.rels[0],
-                                                   block.rels[1], ref)
+                    ref, lambda r, block=block, root=root:
+                    self.nullable_within(
+                        r, block.tree if r.block is block else root))
 
             if block.kind == 'in':
-                inner = block.rels[0]
+                a = block.in_rel = rng.choice(inner)
                 outer = rng.choice(avail)
                 oref = self.merged_refs(ref, [(outer, root)])
                 self.nclauses += 1
-                self.begin_clause(inner, outer)
-                fks = [c for c in outer.table.fks() if c.ref is inner.table]
-                ifks = [c for c in inner.table.fks() if c.ref is outer.table]
+                self.begin_clause(a, outer)
+                fks = [c for c in outer.table.fks() if c.ref is a.table]
+                ifks = [c for c in a.table.fks() if c.ref is outer.table]
                 if fks and rng.random() < self.p['fk']:
                     block.in_expr = oref(outer, rng.choice(fks).name)
                     block.in_col = 'id'
@@ -1682,39 +1787,64 @@ class QueryGenerator:
                 else:
                     block.in_expr = oref(outer,
                                          rng.choice(outer.cols()).name)
-                    block.in_col = rng.choice(inner.cols()).name
+                    block.in_col = rng.choice(a.cols()).name
                 self.end_clause()
-                continue
+            else:
+                # correlation (with each relation, for dense joins), possibly
+                # a complex clause, referencing a third relation of the
+                # subquery and a fourth relation outside
+                corr = [(a, b) for a in block.rels for b in avail
+                        if self.p['dense'] and rng.random() < self.p['dense']]
+                for i in range(len(corr) or (1 if rng.random() < 0.7 else 2)):
+                    if corr:
+                        a, b = corr[i]
+                    else:
+                        a, b = rng.choice(inner), rng.choice(avail)
+                    third = self.third_rel(block.rels, (a,), True, block.tree)
+                    fourth = self.third_rel(avail, (b,), True, root)
+                    oref = self.merged_refs(ref, [(b, root), (fourth, root)])
+                    block.quals.append(self.join_clause(a, b, oref, third,
+                                                        fourth))
+            self.keep_nullable(block)
 
-            # correlation (with each relation, for dense joins)
-            corr = [(inner, outer) for inner in block.rels for outer in avail
-                    if self.p['dense'] and rng.random() < self.p['dense']]
-            for i in range(len(corr) or (1 if rng.random() < 0.7 else 2)):
-                if corr:
-                    inner, outer = corr[i]
-                else:
-                    inner = rng.choice(block.rels)
-                    outer = rng.choice(avail)
-                oref = self.merged_refs(ref, [(outer, root)])
-                block.quals.append(self.join_clause(inner, outer, oref))
+    def keep_nullable(self, block):
+        """
+        Join clauses in the WHERE clause of the subquery of the sublink,
+        referencing the nullable side of each left or right join in it, when
+        it's a single relation (non-strictly, so that the join is not
+        reduced), and a random other relation of the subquery.  Otherwise the
+        planner would remove the join, when the relation is not referenced
+        above it, and the join clauses match a unique index (the query has
+        the target list referencing all relations for that, the subquery
+        does not).
+        """
+        ref = self.nonstrict_refs(
+            self.refs([]), lambda r: self.nullable_within(r, block.tree))
+        for join in self.nodes(block.tree):
+            if not isinstance(join, Join) or \
+                    join.kind not in ('left', 'right'):
+                continue
+            side = join.right if join.kind == 'left' else join.left
+            if isinstance(side, Leaf):
+                other = self.rng.choice([r for r in block.rels
+                                         if r is not side.rel])
+                block.quals.append(self.join_clause(side.rel, other, ref))
 
     def add_filters(self):
         """
         Restrictions on random relations.  For relations on the nullable side
         of a left or right join, the restriction goes to the ON clause of the
         join (so that the join is not reduced), otherwise into the WHERE
-        clause (of the query or of the derived table).  Restrictions on
-        relations under FULL joins are put above them (see filter_place).
+        clause (of the query, of the derived table, or of the subquery of the
+        sublink).  Restrictions on relations under FULL joins are put above
+        them (see filter_place).
         """
         rng = self.rng
         for rel in self.from_rels + self.semi_rels:
             if rng.random() >= self.p['filter']:
                 continue
             for _ in range(1 if rng.random() < 0.8 else 2):
-                if rel.kind == 'semi':
-                    rel.block.quals.append(self.restriction(
-                        rel.cols(), lambda c, a=rel.alias: '%s.%s' % (a, c)))
-                elif rel.kind in ('wrapper', 'lateral') and rng.random() < 0.7:
+                if rel.kind in ('wrapper', 'lateral') and rng.random() < 0.7:
                     rel.quals.append(self.restriction(
                         rel.table.columns,
                         lambda c, a=rel.alias: '%s.%s' % (a, c)))
@@ -1744,13 +1874,15 @@ class QueryGenerator:
         """
         Where to put a restriction on the relation (the quals), and the
         references for it.  Occasionally that's the WHERE clause of the query
-        (which may reduce outer joins).  The ON clauses of FULL joins have
-        only merge- and hash-joinable equalities, so a restriction on a
-        relation under a FULL join is put above it, and references merged
-        columns (see merged_refs), so that the FULL join is not reduced.
+        (of the subquery of the sublink, for a relation in a sublink), which
+        may reduce outer joins.  The ON clauses of FULL joins have only
+        merge- and hash-joinable equalities, so a restriction on a relation
+        under a FULL join is put above it, and references merged columns
+        (see merged_refs), so that the FULL join is not reduced.
         """
+        top = self.where if rel.block is None else rel.block.quals
         if self.rng.random() < self.p['nullable_ok']:
-            return self.where, self.refs([])
+            return top, self.refs([])
         node = rel.leaf
         while node.parent is not None:
             parent = node.parent
@@ -1763,7 +1895,7 @@ class QueryGenerator:
                 return parent.quals, self.merged_refs(
                     self.refs(self.chain(parent)), [(rel, node)])
             node = parent
-        return self.where, self.merged_refs(self.refs([]), [(rel, None)])
+        return top, self.merged_refs(self.refs([]), [(rel, None)])
 
     def generate(self):
         rng = self.rng
@@ -1791,16 +1923,16 @@ class QueryGenerator:
         bounds = [0] + cuts + [len(self.from_rels)]
         for i in range(nitems):
             self.items.append(self.build_tree(
-                self.from_rels[bounds[i]:bounds[i + 1]]))
+                self.from_rels[bounds[i]:bounds[i + 1]], self.joins))
 
         self.wrap_derived()
         self.choose_lateral_derived()
         self.choose_leaf_kinds()
         self.add_values()
         self.choose_derived_extra()
-        self.connect_joins()
+        self.connect_joins(self.joins)
         self.connect_items()
-        self.add_extra_clauses()
+        self.add_extra_clauses(self.from_rels)
         self.add_lateral_clauses()
         self.add_semi_blocks()
         self.add_filters()
@@ -1820,7 +1952,7 @@ class QueryGenerator:
             ',\n     '.join(self.render_tree(item, 0) for item in self.items))
         if self.where:
             sql += '\nWHERE %s' % '\n  AND '.join(
-                self.render_qual(q) for q in self.where)
+                self.render_qual(q, 6) for q in self.where)
         if p['order_by']:
             sql += '\nORDER BY %s' % ', '.join(
                 str(i + 1) for i in range(min(2, len(targets))))
@@ -1828,14 +1960,15 @@ class QueryGenerator:
         lateral = [r for r in self.from_rels if r.kind == 'lateral' or
                    (r.kind == 'function' and r.flavor == 'lateral')]
         tables = [r.table.num for r in rels if r.kind != 'function']
+        joins = self.joins + self.block_joins
         features = {
             'from_items': len(self.items),
             'shape': p['shape'],
             'density': self.density,
-            'left_joins': sum(1 for j in self.joins if j.kind == 'left'),
-            'right_joins': sum(1 for j in self.joins if j.kind == 'right'),
-            'full_joins': sum(1 for j in self.joins if j.kind == 'full'),
-            'cross_joins': sum(1 for j in self.joins if j.kind == 'cross'),
+            'left_joins': sum(1 for j in joins if j.kind == 'left'),
+            'right_joins': sum(1 for j in joins if j.kind == 'right'),
+            'full_joins': sum(1 for j in joins if j.kind == 'full'),
+            'cross_joins': sum(1 for j in joins if j.kind == 'cross'),
             'lateral': (len(lateral) + len(self.values) +
                         sum(1 for d in self.derived if d.lateral)),
             'functions': sum(1 for r in self.from_rels
@@ -1856,24 +1989,57 @@ class QueryGenerator:
 
     # -- rendering ----------------------------------------------------------
 
-    def render_qual(self, qual):
+    @staticmethod
+    def multi_line(qual):
+        """
+        Is the qual a sublink on multiple lines (with more than one relation,
+        or with nested sublinks)?
+        """
+        return isinstance(qual, SemiBlock) and \
+            not (isinstance(qual.tree, Leaf) and not qual.nested)
+
+    def render_qual(self, qual, col):
+        """
+        The qual (a string, or a sublink), starting at the given column of
+        the output (so that the lines of the sublink are aligned).
+        """
         if isinstance(qual, str):
             return qual
-        block = qual
-        first = block.rels[0]
-        from_sql = '%s AS %s' % (first.table.name, first.alias)
-        if len(block.rels) == 2:
-            second = block.rels[1]
-            from_sql += ' JOIN %s AS %s ON (%s)' % (
-                second.table.name, second.alias, block.join_qual)
-        where = ''
-        if block.quals:
-            where = ' WHERE %s' % ' AND '.join(block.quals)
+        return self.render_block(qual, col)
+
+    def render_block(self, block, col):
+        """
+        The sublink, starting at the given column.  A subquery of a single
+        relation without nested sublinks is on a single line, otherwise its
+        FROM and WHERE clauses are on separate lines, aligned with SELECT.
+        The inner joins at the top of its join tree are sometimes written as
+        a FROM list (see from_items).
+        """
         if block.kind == 'in':
-            return '%s IN (SELECT %s.%s FROM %s%s)' % (
-                block.in_expr, first.alias, block.in_col, from_sql, where)
-        return '%s (SELECT 1 FROM %s%s)' % (block.kind.upper(), from_sql,
-                                            where)
+            head = '%s IN (' % block.in_expr
+            target = '%s.%s' % (block.in_rel.alias, block.in_col)
+        else:
+            head = '%s (' % block.kind.upper()
+            target = '1'
+        items, quals = [block.tree], block.quals
+        flat = self.from_items(block.tree)
+        if flat is not None and self.rng.random() < 0.5:
+            items, quals = flat[0], flat[1] + quals
+        if not self.multi_line(block):
+            sql = '%sSELECT %s FROM %s' % (head, target,
+                                           self.render_leaf(block.tree.rel))
+            if quals:
+                sql += ' WHERE %s' % ' AND '.join(quals)
+            return sql + ')'
+        c = col + len(head)
+        pad = ' ' * c
+        sql = '%sSELECT %s\n%sFROM %s' % (
+            head, target, pad, (',\n%s     ' % pad).join(
+                self.render_tree(item, c) for item in items))
+        for i, q in enumerate(quals):
+            sql += '\n%s%s' % (pad, '  AND ' if i else 'WHERE ')
+            sql += self.render_qual(q, c + 6)
+        return sql + ')'
 
     def render_leaf(self, rel):
         t = rel.table
@@ -1907,12 +2073,13 @@ class QueryGenerator:
 
     def from_items(self, node):
         """
-        The FROM list of a derived table with the inner (and cross) joins at
-        the top of its join tree flattened (FROM a, b WHERE ...), and the
-        quals of the flattened joins (for WHERE).  Joins of FROM-less
-        subqueries are not flattened (the planner would not remove them from
-        a FROM list), nor are joins with sublinks (they'd be pulled up above
-        a different subtree).  None if there's no such join.
+        The FROM list of a subquery (a derived table, or the subquery of a
+        sublink) with the inner (and cross) joins at the top of its join tree
+        flattened (FROM a, b WHERE ...), and the quals of the flattened joins
+        (for WHERE).  Joins of FROM-less subqueries are not flattened (the
+        planner would not remove them from a FROM list), nor are joins with
+        sublinks (they'd be pulled up above a different subtree).  None if
+        there's no such join.
         """
         if not isinstance(node, Join) or \
                 node.kind not in ('inner', 'cross') or \
@@ -1956,7 +2123,7 @@ class QueryGenerator:
                 sql_from)
             if quals:
                 sql += '\n%s  WHERE %s' % (pad, ('\n%s    AND ' % pad).join(
-                    self.render_qual(q) for q in quals))
+                    self.render_qual(q, len(pad) + 8) for q in quals))
             return sql + ') AS %s' % node.alias
         left = self.render_tree(node.left, indent)
         right = self.render_tree(node.right, indent + 2)
@@ -1964,15 +2131,25 @@ class QueryGenerator:
             right = '(%s)' % right
         sql = '%s\n%s%s %s' % (left, pad, JOIN_KEYWORDS[node.kind], right)
         if node.kind != 'cross':
-            sql += ' ON (%s)' % (' AND '.join(self.render_qual(q)
-                                              for q in node.quals) or 'true')
+            # multi-line sublinks start on a new line (the clause is not on
+            # the first line, so the column is the absolute one)
+            sql += ' ON ('
+            for i, q in enumerate(node.quals):
+                if self.multi_line(q):
+                    sql += '%s\n%s  ' % (' AND' if i else '', pad)
+                elif i:
+                    sql += ' AND '
+                sql += self.render_qual(q, len(sql) - sql.rfind('\n') - 1)
+            sql += ')' if node.quals else 'true)'
         return sql
 
 
 def generate_query(schema, seed, nrels, num, full_joins=False,
-                   complex_clauses=True, density=None):
+                   complex_clauses=True, density=None, semijoins=True,
+                   antijoins=True):
     return QueryGenerator(schema, seed, nrels, num, full_joins,
-                          complex_clauses, density).generate()
+                          complex_clauses, density, semijoins,
+                          antijoins).generate()
 
 
 # ---------------------------------------------------------------------------
@@ -2592,11 +2769,13 @@ def prepare_schema(session, schema, setup, fingerprint, args):
 
 
 def description(args):
-    return 'seed %d, %d relations, %d queries%s%s%s' \
+    return 'seed %d, %d relations, %d queries%s%s%s%s%s' \
         % (args.seed, args.relations, args.queries,
            ', FULL joins' if args.full_joins else '',
            '' if args.complex_clauses else ', no complex clauses',
-           ', %s joins' % args.density if args.density else '')
+           ', %s joins' % args.density if args.density else '',
+           '' if args.semijoins else ', no semi joins',
+           '' if args.antijoins else ', no anti joins')
 
 
 def write_sql_setup(out, schema, setup, fingerprint, settings):
@@ -2706,7 +2885,7 @@ def run_queries(args, session, schema, writer, output, sqlfile, summary,
     for num in range(1, args.queries + 1):
         query = generate_query(schema, args.seed, args.relations, num,
                                args.full_joins, args.complex_clauses,
-                               args.density)
+                               args.density, args.semijoins, args.antijoins)
         if sqlfile is not None:
             write_sql_query(sqlfile, query)
         session.note('query %d/%d' % (num, args.queries))
@@ -2907,6 +3086,12 @@ def parse_args(argv):
                    action='store_false',
                    help='do not generate complex join clauses, referencing '
                    'more than two relations (e.g. t1.a + t2.b = t3.c)')
+    g.add_argument('--no-semijoin', dest='semijoins', action='store_false',
+                   help='do not generate semi joins (EXISTS and IN '
+                   'sublinks are NOT EXISTS instead)')
+    g.add_argument('--no-antijoin', dest='antijoins', action='store_false',
+                   help='do not generate anti joins (NOT EXISTS sublinks '
+                   'are EXISTS instead)')
     m = g.add_mutually_exclusive_group()
     m.add_argument('--sparse', dest='density', action='store_const',
                    const='sparse',
@@ -3009,7 +3194,8 @@ def main(argv=None):
         write_sql_query(out, generate_query(schema, args.seed, args.relations,
                                             num, args.full_joins,
                                             args.complex_clauses,
-                                            args.density))
+                                            args.density, args.semijoins,
+                                            args.antijoins))
     if out is not sys.stdout:
         out.close()
     return 0

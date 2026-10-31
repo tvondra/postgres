@@ -20,9 +20,10 @@ For example, to plan 100 queries joining 12 relations each:
 
 The schema (and the data) and the queries are determined by the seed and the
 number of relations (and the --min-rows, --max-rows, --full-joins,
---no-complex-clauses, --sparse and --dense options), and do not depend on the
-Python version.  Query K is the same no matter how many queries are
-generated, so a run with more queries extends a run with fewer queries.
+--no-complex-clauses, --no-semijoin, --no-antijoin, --sparse and --dense
+options), and do not depend on the Python version.  Query K is the same no
+matter how many queries are generated, so a run with more queries extends a
+run with fewer queries.
 
 The tool requires Python 3.8 or later and psycopg2 (only --dry-run works
 without psycopg2).  The -h, -p, -U and -d options are passed to libpq (as in
@@ -54,6 +55,12 @@ Options:
     --no-complex-clauses
                 do not generate complex join clauses, referencing more than
                 two relations (e.g. t1.a + t2.b = t3.c)
+    --no-semijoin
+                do not generate semi joins (EXISTS and IN sublinks are NOT
+                EXISTS instead)
+    --no-antijoin
+                do not generate anti joins (NOT EXISTS sublinks are EXISTS
+                instead)
     --sparse    generate only sparse joins, each relation joined to a few
                 other relations (by default, both sparse and dense joins are
                 generated)
@@ -153,7 +160,8 @@ query are random:
     no WHERE clause); v is referenced in the target list, and in join
     clauses in WHERE
   - EXISTS, NOT EXISTS and IN sublinks, in WHERE and in ON clauses (pulled up
-    as semi and anti joins)
+    as semi and anti joins), with subqueries joining one or more relations,
+    and sublinks nested in them (see below)
   - a random number of join clauses: foreign key joins, joins on the id
     columns (equivalence classes of many relations), equalities, expressions
     (also of both relations on one side, a.x + b.z = b.y), inequalities, OR
@@ -172,6 +180,26 @@ pulled-up LATERAL subqueries have no column computed from other relations,
 the extra columns of subqueries on the nullable side of outer joins reference
 at most one relation (within the subquery), and the merged columns of FULL
 joins (see below) are coalesce(a.x, constant).
+
+The subquery of a sublink joins one or more relations, by a random join tree
+of inner, left, right and cross joins (with join clauses and restrictions as
+in the FROM clause), and may contain other sublinks, in its WHERE clause or
+in the ON clauses of its joins, nested to any depth.  E.g. NOT EXISTS with
+an EXISTS in its subquery becomes an anti join with a semi join on its right
+side.  EXISTS and NOT EXISTS sublinks are correlated by join clauses in the
+WHERE clauses of their subqueries, IN sublinks only by the outer expression
+(the subquery is not correlated).  A nested sublink references only the
+relations of the subquery it's nested in (the planner would not pull up a
+sublink referencing relations of both, and so it would be planned as a
+separate join problem).  The WHERE clause of a subquery also references the
+relation on the nullable side of each of its left and right joins (when
+that's a single relation) by a non-strict join clause, e.g. coalesce(a.x,
+constant) = b.y, so that the planner does not remove the join.  With
+--no-semijoin, the EXISTS and IN sublinks are replaced by NOT EXISTS, with
+--no-antijoin, the NOT EXISTS sublinks are replaced by EXISTS (the queries
+are the same otherwise, except that with --no-semijoin, the random choices
+following an IN sublink differ), and with both options, there are no
+sublinks.
 
 The joins of a query are either sparse or dense (by default, both kinds of
 queries are generated, --sparse or --dense generates only one kind).  In
@@ -271,10 +299,12 @@ The CSV file has a row for each query, with the columns:
     shape                       the shape of the join trees
     density                     sparse or dense joins
     left_joins, right_joins, full_joins, cross_joins
-                                number of joins of each type
+                                number of joins of each type (including
+                                the joins in sublinks)
     lateral                     number of LATERAL subqueries and functions
     functions                   number of functions in FROM
     semi_joins, anti_joins      number of (NOT) EXISTS / IN sublinks
+                                (including the nested ones)
     derived                     number of subqueries wrapping joins
     wrappers                    number of subqueries wrapping a table
     self_joins                  number of duplicate tables

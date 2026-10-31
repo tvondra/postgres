@@ -191,15 +191,20 @@ FULL joins are generated only with --full-joins, because the planner plans
 the two sides of each FULL join as separate join problems, and the FULL join
 itself as a join problem of two relations (its two sides), which then is a
 single relation of the join problem above it.  So with FULL joins, a query is
-planned as multiple smaller join problems.  The first clause connecting the
-sides of a FULL join is a hash-joinable equality (the planner requires merge-
-or hash-joinable FULL join conditions).  A strict clause referencing a side
-of a FULL join from above (in WHERE, or in the ON clause of an inner join)
-would make the planner reduce the FULL join to a left or inner join, so such
-clauses usually reference merged columns, coalesce(a.x, b.y), like the
-columns merged by FULL JOIN ... USING.  Sublinks are not put into the ON
-clauses of FULL joins (they would not be pulled up), and LATERAL subqueries
-do not reference the left side of a FULL join (that's not allowed).
+planned as multiple smaller join problems.  The planner requires merge- or
+hash-joinable FULL join conditions (a merge join needs all clauses
+merge-joinable, a hash join needs a hash-joinable one), and it replaces an
+equality by a constant true when the merged columns (see below) are equal to
+a constant.  So the ON clauses of FULL joins have only merge- and
+hash-joinable equalities of the two sides.  A strict clause referencing a
+side of a FULL join from above (in WHERE, or in the ON clause of an inner
+join) would make the planner reduce the FULL join to a left or inner join,
+so such clauses usually reference merged columns, coalesce(a.x, b.y), like
+the columns merged by FULL JOIN ... USING.  That includes restrictions on the
+relations under FULL joins, which are put above them.  Sublinks are not put
+into the ON clauses of FULL joins (they would not be pulled up), and LATERAL
+subqueries do not reference the left side of a FULL join (that's not
+allowed).
 
 The benchmark sets
 

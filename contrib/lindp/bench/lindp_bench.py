@@ -497,16 +497,20 @@ class QueryGenerator:
     the two sides of each FULL join as separate join problems, and the FULL
     join itself as a join problem of two relations, which is a single
     relation of the join problem above it.  The planner requires merge- or
-    hash-joinable conditions for FULL joins, so the first clause connecting
-    the sides of a FULL join is a hash-joinable equality.  Strict clauses
+    hash-joinable conditions for FULL joins (a merge join needs all clauses
+    merge-joinable, a hash join needs a hash-joinable one), and it replaces
+    an equality by a constant true when the merged columns (see below) are
+    equal to a constant, so the ON clauses of FULL joins have only merge-
+    and hash-joinable equalities of the two sides.  Strict clauses
     referencing a side of a FULL join from above (in WHERE, or in the ON
     clause of an inner join) would reduce it to a left or inner join, so
     such clauses usually reference merged columns, coalesce(a.x, b.y), like
-    the columns merged by FULL JOIN ... USING.  The other features are
-    generated as without full_joins, except that sublinks are not put into
-    the ON clauses of FULL joins (they would not be pulled up), and LATERAL
-    subqueries do not reference the left side of a FULL join (that's not
-    allowed).
+    the columns merged by FULL JOIN ... USING.  That includes restrictions
+    on the relations under FULL joins, which are put above them.  The other
+    features are generated as without full_joins, except that sublinks are
+    not put into the ON clauses of FULL joins (they would not be pulled up),
+    and LATERAL subqueries do not reference the left side of a FULL join
+    (that's not allowed).
     """
 
     def __init__(self, schema, seed, nrels, num, full_joins=False,
@@ -895,10 +899,11 @@ class QueryGenerator:
         equality or something else).  It may be a complex clause, referencing
         a third relation (on the side of a) and possibly a fourth one (on the
         side of b), e.g. a.x + c.z = b.y + d.w.  ref(rel, column) produces
-        the references.  With equi, the clause is a hash-joinable equality of
-        expressions of a and b (not of constant columns, which the planner
-        would substitute).  own is a subquery relation referenced from within
-        the subquery, where only the columns of its table are available.
+        the references.  With equi, the clause is a merge- and hash-joinable
+        equality of expressions of the two sides (not of constant columns,
+        which the planner would substitute).  own is a subquery relation
+        referenced from within the subquery, where only the columns of its
+        table are available.
         """
         self.begin_clause(a, b)
         clause = self.make_join_clause(a, b, ref, third, fourth, equi, own)
@@ -1398,8 +1403,8 @@ class QueryGenerator:
 
     def connect_joins(self):
         """
-        A clause connecting the two sides of each (non-cross) join, a
-        hash-joinable one first for FULL joins.  Joins of LATERAL items with
+        Clauses connecting the two sides of each (non-cross) join, merge- and
+        hash-joinable equalities for FULL joins.  Joins of LATERAL items with
         on_true get none (they're joined by the lateral references).
         """
         rng = self.rng
@@ -1409,9 +1414,9 @@ class QueryGenerator:
             nclauses = 1
             while rng.random() < self.p['multi'] and nclauses < 4:
                 nclauses += 1
-            for i in range(nclauses):
-                clause = self.connecting_clause(
-                    join, equi=(join.kind == 'full' and i == 0))
+            for _ in range(nclauses):
+                clause = self.connecting_clause(join,
+                                                equi=(join.kind == 'full'))
                 if clause not in join.quals:
                     join.quals.append(clause)
 
@@ -1537,7 +1542,10 @@ class QueryGenerator:
         return ref
 
     def add_extra_clauses(self):
-        """Join clauses between pairs of relations (cycles)."""
+        """
+        Join clauses between pairs of relations (cycles), merge- and
+        hash-joinable equalities in the ON clauses of FULL joins.
+        """
         if len(self.from_rels) < 2:
             return
         for a, b in self.extra_pairs():
@@ -1564,7 +1572,8 @@ class QueryGenerator:
                                    join.left)
             fourth = self.third_rel(self.rels_of(join.right), (b,),
                                     strict_right, join.right)
-            join.quals.append(self.join_clause(a, b, ref, third, fourth))
+            join.quals.append(self.join_clause(a, b, ref, third, fourth,
+                                               equi=(join.kind == 'full')))
 
     def add_lateral_clauses(self):
         """
@@ -1692,9 +1701,10 @@ class QueryGenerator:
     def add_filters(self):
         """
         Restrictions on random relations.  For relations on the nullable side
-        of an outer join, the restriction goes to the ON clause of the outer
-        join (so that the outer join is not reduced), otherwise into the
-        WHERE clause (of the query or of the derived table).
+        of a left or right join, the restriction goes to the ON clause of the
+        join (so that the join is not reduced), otherwise into the WHERE
+        clause (of the query or of the derived table).  Restrictions on
+        relations under FULL joins are put above them (see filter_place).
         """
         rng = self.rng
         for rel in self.from_rels + self.semi_rels:
@@ -1709,12 +1719,11 @@ class QueryGenerator:
                         rel.table.columns,
                         lambda c, a=rel.alias: '%s.%s' % (a, c)))
                 else:
-                    host, scope = self.filter_place(rel)
+                    host, ref = self.filter_place(rel)
                     host.append(self.restriction(
                         [c for c in rel.cols() if c.lo < c.hi] or
                         rel.table.columns,
-                        lambda c, rel=rel, scope=scope:
-                            self.ref(rel, c, scope)))
+                        lambda c, rel=rel, ref=ref: ref(rel, c)))
 
     def restriction(self, cols, ref):
         """
@@ -1732,19 +1741,29 @@ class QueryGenerator:
         return self.filter_clause(col, ref(col.name))
 
     def filter_place(self, rel):
+        """
+        Where to put a restriction on the relation (the quals), and the
+        references for it.  Occasionally that's the WHERE clause of the query
+        (which may reduce outer joins).  The ON clauses of FULL joins have
+        only merge- and hash-joinable equalities, so a restriction on a
+        relation under a FULL join is put above it, and references merged
+        columns (see merged_refs), so that the FULL join is not reduced.
+        """
         if self.rng.random() < self.p['nullable_ok']:
-            return self.where, []
+            return self.where, self.refs([])
         node = rel.leaf
         while node.parent is not None:
             parent = node.parent
             if isinstance(parent, Derived):
-                return parent.quals, self.chain(parent) + [parent]
-            if parent.kind == 'full' or \
-                    (parent.kind == 'left' and node is parent.right) or \
+                scope = self.chain(parent) + [parent]
+                return parent.quals, self.merged_refs(self.refs(scope),
+                                                      [(rel, parent.child)])
+            if (parent.kind == 'left' and node is parent.right) or \
                     (parent.kind == 'right' and node is parent.left):
-                return parent.quals, self.chain(parent)
+                return parent.quals, self.merged_refs(
+                    self.refs(self.chain(parent)), [(rel, node)])
             node = parent
-        return self.where, []
+        return self.where, self.merged_refs(self.refs([]), [(rel, None)])
 
     def generate(self):
         rng = self.rng

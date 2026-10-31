@@ -55,9 +55,9 @@ CSV_FIELDS = [
     'cost_ratio', 'join_problems',
     'from_items', 'shape', 'density', 'left_joins', 'right_joins',
     'full_joins', 'cross_joins',
-    'lateral', 'functions', 'semi_joins', 'anti_joins', 'derived',
-    'wrappers', 'self_joins', 'join_clauses', 'join_pairs', 'max_join_pairs',
-    'filters',
+    'lateral', 'functions', 'semi_joins', 'anti_joins', 'subplans',
+    'outer_anti_joins', 'derived', 'wrappers', 'self_joins', 'join_clauses',
+    'join_pairs', 'max_join_pairs', 'filters',
     'standard_error', 'lindp_error',
 ]
 
@@ -341,6 +341,7 @@ class Rel:
         self.extra = None           # extra column of a wrapper / lateral
         self.extra_expr = None
         self.extra_rels = set()     # other relations the extra references
+        self.lateral_rels = set()   # relations the function / extra reference
         self.func = None            # the function call (function)
 
     def cols(self):
@@ -366,6 +367,8 @@ class Join(Node):
         self.right = right
         self.quals = []
         self.on_true = False        # no clause connecting the two sides
+        self.anti = None            # side tested by IS NULL (anti join)
+        self.anti_null = None       # (relation, column, quals, scope)
         left.parent = self
         right.parent = self
 
@@ -407,22 +410,28 @@ class Values(Node):
 
 class SemiBlock:
     """
-    An EXISTS, NOT EXISTS or IN sublink (pulled up as semi/anti join), with
-    a join tree of its relations, and possibly other sublinks nested in it.
-    An IN sublink may compare multiple expressions, (a.x, b.y) IN (SELECT
-    c.x, c.y ...), and use another operator, a.x < ANY (SELECT c.x ...).
+    An EXISTS, NOT EXISTS, IN or NOT IN sublink (pulled up as semi/anti
+    join), with a join tree of its relations, and possibly other sublinks
+    nested in it.  An IN sublink may compare multiple expressions, (a.x,
+    b.y) IN (SELECT c.x, c.y ...), and use another operator, a.x < ANY
+    (SELECT c.x ...), and a NOT IN sublink negates it, NOT (a.x < ANY ...).
+    The planner pulls up a NOT IN sublink (as an anti join) only if it
+    proves that neither side is null (nonnull), otherwise it's a SubPlan.
     """
 
     def __init__(self, kind, rels, parent):
-        self.kind = kind            # exists, not exists or in
+        self.kind = kind            # exists, not exists, in or not in
         self.rels = rels            # relations of the subquery
         self.parent = parent        # SemiBlock it's nested in (or None)
         self.nested = []            # SemiBlocks nested in it
         self.tree = None            # join tree of the relations
         self.quals = []             # WHERE (quals and nested SemiBlocks)
         self.in_exprs = []          # outer expressions of IN
+        self.in_outer = []          # (relation, column) of the expressions
         self.in_targets = []        # (relation, column) returned for IN
+        self.in_cols = []           # the returned expressions (SQL)
         self.in_op = '='            # operator of IN (= ANY), or of ANY
+        self.nonnull = None         # NOT IN provably without nulls
 
 
 JOIN_KEYWORDS = {'inner': 'JOIN', 'left': 'LEFT JOIN', 'right': 'RIGHT JOIN',
@@ -442,33 +451,34 @@ class QueryGenerator:
     Generates a random join query of a given number of relations.
 
     The relations are split between the FROM clause and sublinks in WHERE or
-    in ON clauses (EXISTS, NOT EXISTS, IN), which the planner turns into semi
-    and anti joins.  The FROM clause has one or more items, each a random join
-    tree (left-deep, right-deep, bushy) of inner, left, right and cross joins.
-    Leaves of the trees are tables (sometimes many copies of the same table),
-    set-returning functions (LATERAL or not), simple subqueries (pulled up by
-    the planner), and LATERAL subqueries (pulled up or not), whose output may
-    reference another relation (a lateral PlaceHolderVar, when pulled up to
-    the nullable side of an outer join).  Subtrees may be wrapped in
-    subqueries (pulled up by the planner), LATERAL ones too, and the inner
-    joins at the top of a subquery are sometimes written as a FROM list.  The
-    LATERAL subqueries not pulled up and the LATERAL functions within LATERAL
-    subqueries may reference the relations those are LATERAL to.  Subtrees on
-    the nullable side of outer joins may be joined to FROM-less LATERAL
-    subqueries (removed by the planner), and subqueries there may get an
-    extra column, a constant or an expression of their relations and of the
-    relations they are LATERAL to (some are then correlated only by it).  The
-    extra columns become PlaceHolderVars evaluated at the subtrees, and are
-    referenced in the target list and in join clauses.  Each join gets a
-    clause connecting its two sides (preferably a foreign key join, or a join
-    of the id columns, making equivalence classes of many relations), except
-    that a join of a LATERAL item may be ON true, joined only by the lateral
-    references.  Extra join clauses may be added anywhere, making the query
-    graph cyclic.  Some join clauses are complex, referencing three or four
-    relations (a.x + c.z = b.y, a.x + c.z = b.y + d.w), some clauses of two
-    relations have an expression of both on one side (a.x + b.z = b.y), and
-    the clauses of outer joins may reference the nullable sides of lower
-    outer joins on their non-nullable side.
+    in ON clauses (EXISTS, NOT EXISTS, IN, NOT IN), which the planner turns
+    into semi and anti joins.  The FROM clause has one or more items, each a
+    random join tree (left-deep, right-deep, bushy) of inner, left, right and
+    cross joins.  Leaves of the trees are tables (sometimes many copies of
+    the same table), set-returning functions (LATERAL or not), simple
+    subqueries (pulled up by the planner), and LATERAL subqueries (pulled up
+    or not), whose output may reference another relation (a lateral
+    PlaceHolderVar, when pulled up to the nullable side of an outer join).
+    Subtrees may be wrapped in subqueries (pulled up by the planner), LATERAL
+    ones too, and the inner joins at the top of a subquery are sometimes
+    written as a FROM list.  The LATERAL subqueries not pulled up and the
+    LATERAL functions within LATERAL subqueries may reference the relations
+    those are LATERAL to.  Subtrees on the nullable side of outer joins may
+    be joined to FROM-less LATERAL subqueries (removed by the planner), and
+    subqueries there may get an extra column, a constant or an expression of
+    their relations and of the relations they are LATERAL to (some are then
+    correlated only by it).  The extra columns become PlaceHolderVars
+    evaluated at the subtrees, and are referenced in the target list and in
+    join clauses.  Each join gets a clause connecting its two sides
+    (preferably a foreign key join, or a join of the id columns, making
+    equivalence classes of many relations), except that a join of a LATERAL
+    item may be ON true, joined only by the lateral references.  Extra join
+    clauses may be added anywhere, making the query graph cyclic.  Some join
+    clauses are complex, referencing three or four relations (a.x + c.z =
+    b.y, a.x + c.z = b.y + d.w), some clauses of two relations have an
+    expression of both on one side (a.x + b.z = b.y), and the clauses of
+    outer joins may reference the nullable sides of lower outer joins on
+    their non-nullable side.
 
     The subquery of a sublink joins one or more relations, by a random join
     tree of inner, left, right and cross joins (with join clauses as above),
@@ -477,19 +487,31 @@ class QueryGenerator:
     side).  The EXISTS and NOT EXISTS sublinks are correlated in the WHERE
     clauses of their subqueries, and a sublink nested in a subquery
     references only the relations of that subquery (the planner would not
-    pull it up otherwise).  The IN sublinks compare one or more expressions
-    of the relations outside to columns of the subquery, (a.x, b.y) IN
-    (SELECT c.x, c.y ...), by equality or by another operator, a.x < ANY
-    (SELECT c.x ...), the columns may be unique or have many duplicates, and
-    some of the subqueries are correlated too (see in_sublink).  The WHERE
-    clause of a subquery references the nullable side of each outer join in
-    it, when it's a single relation, by a non-strict join clause, so that
-    the planner does not remove the join (the target list of the query does
-    that for the FROM clause).  Without semijoins, the EXISTS and IN
-    sublinks are NOT EXISTS, without antijoins, the NOT EXISTS sublinks are
-    EXISTS, and without both, there are no sublinks.  Without correlated,
-    the IN sublinks are not correlated, and without composite, they compare
-    a single expression.
+    pull it up otherwise).  The IN and NOT IN sublinks compare one or more
+    expressions of the relations outside to columns of the subquery, (a.x,
+    b.y) IN (SELECT c.x, c.y ...), by equality or by another operator, a.x <
+    ANY (SELECT c.x ...), the columns may be unique or have many duplicates,
+    and some of the subqueries are correlated too (see in_sublink).  The
+    planner turns a NOT IN sublink into an anti join only if it proves that
+    neither side is null, which most of them allow, the others are SubPlans
+    (see not_in_nulls).  The WHERE clause of a subquery references the
+    nullable side of each outer join in it, when it's a single relation, by
+    a non-strict join clause, so that the planner does not remove the join
+    (the target list of the query does that for the FROM clause).  Without
+    semijoins, the EXISTS and IN sublinks are NOT EXISTS and NOT IN, without
+    antijoins, the NOT EXISTS and NOT IN sublinks are EXISTS and IN, and
+    without both, there are no sublinks.  Without correlated, the IN and NOT
+    IN sublinks are not correlated, and without composite, they compare a
+    single expression.
+
+    Some left, right and FULL joins (in the FROM clause, and in subqueries of
+    sublinks) are reduced to anti joins by the planner: an IS NULL qual above
+    the join tests a NOT NULL column (or the whole row) of a relation on its
+    nullable side, LEFT JOIN b ... WHERE b.id IS NULL (see
+    choose_anti_targets).  Strict clauses referencing the nullable side of
+    such a join from above it would reduce it to an inner join instead (and
+    the IS NULL qual to false), so they're not generated (see hidden).
+    Without antijoins, there are no such joins.
 
     The joins of a query are sparse or dense (density, chosen randomly if
     None).  In sparse queries, each relation is joined to a few other
@@ -513,15 +535,16 @@ class QueryGenerator:
 
     All the subqueries and sublinks are pulled up by the planner, and so with
     the collapse limits set high enough, the query is a single join problem
-    of all its relations.  Lateral subqueries with OFFSET 0, LIMIT or
-    aggregates are planned separately, but contain only a single table, and
-    count as one relation of the join problem.  LATERAL subqueries wrapping
-    joins (and the FROM-less ones) reference only relations within the
-    lowest outer join containing them (the planner would not pull them up
-    otherwise), and semi and anti joins count as outer joins in this regard.
-    So they have no sublinks in WHERE, and sublinks in ON clauses above them
-    are put there only if the semi or anti join includes the relations they
-    reference.
+    of all its relations, except for the NOT IN sublinks that may return
+    nulls (SubPlans, their subqueries are separate join problems).  Lateral
+    subqueries with OFFSET 0, LIMIT or aggregates are planned separately, but
+    contain only a single table, and count as one relation of the join
+    problem.  LATERAL subqueries wrapping joins (and the FROM-less ones)
+    reference only relations within the lowest outer join containing them
+    (the planner would not pull them up otherwise), and semi and anti joins
+    count as outer joins in this regard.  So they have no sublinks in WHERE,
+    and sublinks in ON clauses above them are put there only if the semi or
+    anti join includes the relations they reference.
 
     FULL joins are generated only with full_joins, because the planner plans
     the two sides of each FULL join as separate join problems, and the FULL
@@ -626,6 +649,13 @@ class QueryGenerator:
             p['semi_outer'] = rng.choice([0.0, 0.3, 0.6])
         if not self.semijoins and not self.antijoins:
             p['semi'] = 0.0
+        # probability of an outer join reduced to an anti join (see
+        # choose_anti_targets), drawn using a separate random number
+        # generator, so that the other choices are the same without antijoins
+        p['anti'] = 0.0
+        if self.antijoins:
+            p['anti'] = Random('%s/anti' % self.rng_key).choice(
+                [0.0, 0.0, 0.2, 0.5])
         # probability of an extra join clause for each pair of relations
         # (drawn only for dense queries, so that sparse ones are the same)
         p['dense'] = 0.0
@@ -695,6 +725,37 @@ class QueryGenerator:
                     return True
             node = parent
         return False
+
+    @staticmethod
+    def hidden(x, root):
+        """
+        Is the relation (or node) on the nullable side of an outer join
+        reduced to an anti join (see choose_anti_targets) within the subtree
+        (or anywhere, if root is None)?  A strict reference to it from above
+        the join would reduce the join to an inner join instead (and the IS
+        NULL qual to false).
+        """
+        node = x.leaf if isinstance(x, Rel) else x
+        while node is not root and node.parent is not None:
+            parent = node.parent
+            if isinstance(parent, Join) and parent.anti is not None and \
+                    getattr(parent, parent.anti) is node:
+                return True
+            node = parent
+        return False
+
+    def unhidden(self, rels, node):
+        """
+        The relations a clause in the node (e.g. the correlation of a LATERAL
+        subquery, or the ON clause of a join, for the relations of its sides)
+        may reference, except those on the nullable side (not containing the
+        node) of an outer join reduced to an anti join (see hidden).  They
+        are null in all rows there, so the subquery would return no rows (or
+        nulls), and the join would never match, or (with a non-strict
+        reference) compare constants, contradicting each other.
+        """
+        return [r for r in rels
+                if not self.hidden(r, self.lca(r.leaf, node))]
 
     @staticmethod
     def lowest_outer_join(node):
@@ -839,12 +900,13 @@ class QueryGenerator:
         """
         Relations to reference in a strict clause.  Clauses referencing the
         nullable side of an outer join from above would turn the outer join
-        into an inner join, so that's done only occasionally.
+        into an inner join, so that's done only occasionally, and never for
+        the outer joins reduced to anti joins (see hidden).
         """
         ok = [r for r in rels if not self.nullable_within(r, root)]
         if ok and self.rng.random() >= self.p['nullable_ok']:
             return ok
-        return rels
+        return [r for r in rels if not self.hidden(r, root)]
 
     def third_rel(self, rels, exclude, strict, root=None):
         """
@@ -1235,6 +1297,7 @@ class QueryGenerator:
             rel.visible = rel.visible + outer
             rel.anchor = self.correlated(rel.leaf, rel.visible)
             other = rng.choice(rel.anchor)
+            rel.lateral_rels.add(other)
             c = rng.choice(other.cols())
             x = self.outer_ref(other, c.name, self.chain(rel.leaf))
             if rng.random() < 0.5:
@@ -1259,6 +1322,7 @@ class QueryGenerator:
         """
         rng = self.rng
         other = rng.choice(rel.visible)
+        rel.lateral_rels.add(other)
         c = rng.choice(rel.table.columns)
         oc = rng.choice(other.cols())
         x = '%s.%s' % (rel.alias, c.name)
@@ -1301,7 +1365,7 @@ class QueryGenerator:
                 d.visible = visible
                 d.anchor = self.correlated(d, visible)
 
-    def phv_expr(self, inner, outer, iref, oref):
+    def phv_expr(self, inner, outer, iref, oref, node):
         """
         The extra column v of a subquery on the nullable side of an outer
         join (a PlaceHolderVar, when referenced above the outer join): a
@@ -1311,11 +1375,15 @@ class QueryGenerator:
         the relations a reference to the column depends on (the relations the
         PlaceHolderVar is evaluated at and references), and the kind of the
         expression.  Without complex clauses, it references at most one
-        relation, within the subquery.
+        relation, within the subquery.  It never references the relations
+        null in all rows in the node (the subquery, see unhidden), so that
+        it's not null in all of them.
         """
         rng = self.rng
+        irefs = self.unhidden(inner, node)
+        orefs = self.unhidden(outer, node)
         kinds = ['const', 'inner', 'inner']
-        if self.complex_clauses and outer:
+        if self.complex_clauses and orefs:
             kinds = ['const', 'inner', 'mixed', 'mixed', 'outer', 'outer']
         kind = rng.choice(kinds)
         k = rng.randint(0, 10)
@@ -1327,21 +1395,113 @@ class QueryGenerator:
             # evaluated at all relations of the subquery
             return str(k), set(inner), kind
         if kind == 'outer':
-            o = rng.choice(outer)
+            o = rng.choice(orefs)
             return ('coalesce(%s, %d)' % (oref(o, col(o)), k),
                     set(inner) | {o}, kind)
         n = 1
-        if self.complex_clauses and len(inner) >= 2 and rng.random() < 0.4:
+        if self.complex_clauses and len(irefs) >= 2 and rng.random() < 0.4:
             n = 2
-        rels = rng.sample(inner, n)
+        rels = rng.sample(irefs, n)
         args = [iref(r, col(r)) for r in rels]
         if kind == 'mixed':
-            o = rng.choice(outer)
+            o = rng.choice(orefs)
             args.append(oref(o, col(o)))
             rels.append(o)
         elif n == 1:
             args.append(str(k))
         return 'coalesce(%s)' % ', '.join(args), set(rels), kind
+
+    def choose_anti_targets(self, joins, top):
+        """
+        Outer joins reduced to anti joins by the planner, by an IS NULL qual
+        above the join, testing a NOT NULL column (or the whole row) of a
+        relation on its nullable side (a random side of a FULL join), e.g.
+        LEFT JOIN b ... WHERE b.id IS NULL, in a random place the planner
+        passes the qual down to the join from (see anti_hosts), top being
+        the WHERE clause (of the query, or of the subquery of the sublink).
+        The relation is a table (referenced directly, or through derived
+        tables), or a subquery wrapping one, not on the nullable side of
+        another outer join within that side.  Strict clauses referencing that
+        side from above the join would reduce it to an inner join instead
+        (see hidden), and so would those referencing the extra columns of
+        LATERAL subqueries referencing it.  Other references to it from
+        outside, e.g. in LATERAL functions, would be null in all rows,
+        making the query return no rows, so the joins with such subqueries
+        and functions outside are skipped (and the join clauses above the
+        join and the correlations of LATERAL subqueries avoid that side, see
+        unhidden).  The quals are added at the end (see add_anti_quals).
+        """
+        rng = self.rng
+        for join in joins:
+            if join.kind not in ('left', 'right', 'full') or \
+                    rng.random() >= self.p['anti']:
+                continue
+            if join.kind == 'full':
+                side = rng.choice(['left', 'right'])
+            else:
+                side = 'right' if join.kind == 'left' else 'left'
+            node = getattr(join, side)
+            inside = self.rels_of(node)
+            cands = [r for r in inside
+                     if r.kind in ('plain', 'wrapper', 'semi') and
+                     not self.nulled(r.leaf, node)]
+            hosts = self.anti_hosts(join, top)
+            if not cands or not hosts or \
+                    any((r.extra_rels | r.lateral_rels) & set(inside)
+                        for r in self.from_rels if r not in inside):
+                continue
+            rel = rng.choice(cands)
+            quals, scope = rng.choice(hosts)
+            t = rng.random()
+            col = 'id'
+            if t < 0.15 and (rel.kind == 'semi' or
+                             (rel.kind == 'plain' and
+                              len(self.chain(rel.leaf)) == len(scope))):
+                col = None
+            elif t < 0.35:
+                col = rng.choice([c.name for c in rel.table.columns
+                                  if not c.nullable])
+            join.anti = side
+            join.anti_null = (rel, col, quals, scope)
+
+    def anti_hosts(self, join, top):
+        """
+        Places for the IS NULL qual reducing the outer join to an anti join,
+        as (quals, derived tables containing them): the WHERE clauses of
+        derived tables and the ON clauses of inner joins above the join, up
+        to the ON clause of the lowest outer join with the join on its
+        nullable side (the planner does not pass the quals above it down to
+        that side), or else top.  None above a FULL join (the planner passes
+        no quals through it).
+        """
+        hosts = []
+        node = join
+        while node.parent is not None:
+            parent = node.parent
+            if isinstance(parent, Derived):
+                hosts.append((parent.quals, self.chain(parent) + [parent]))
+            elif parent.kind == 'full':
+                return hosts
+            elif parent.kind == 'inner':
+                hosts.append((parent.quals, self.chain(parent)))
+            elif (parent.kind == 'left' and node is parent.right) or \
+                    (parent.kind == 'right' and node is parent.left):
+                hosts.append((parent.quals, self.chain(parent)))
+                return hosts
+            node = parent
+        hosts.append((top, []))
+        return hosts
+
+    def add_anti_quals(self):
+        """The IS NULL quals of the outer joins reduced to anti joins."""
+        for join in self.joins + self.block_joins:
+            if join.anti_null is None:
+                continue
+            rel, col, quals, scope = join.anti_null
+            if col is None:
+                quals.append('%s IS NULL' % rel.alias)
+            else:
+                quals.append('%s IS NULL' % self.ref(rel, col, scope))
 
     def add_values(self):
         """
@@ -1380,9 +1540,11 @@ class QueryGenerator:
                 return self.ref(r, col, scope)
 
             v.extra_expr, v.extra_rels, kind = self.phv_expr(inner, outer,
-                                                             vref, vref)
+                                                             vref, vref, v)
             if kind in ('inner', 'mixed') and rng.random() < 0.5:
-                a = rng.choice(inner)
+                # not the nullable side of an outer join reduced to an anti
+                # join (there's always a relation that's not)
+                a = rng.choice([r for r in inner if not self.hidden(r, x)])
                 join.kind = 'inner'
                 self.nclauses += 1
                 self.begin_clause(a, a)
@@ -1418,7 +1580,7 @@ class QueryGenerator:
 
             d.extra_expr, d.extra_rels, kind = self.phv_expr(
                 self.rels_of(d.child), d.anchor if d.lateral else [], iref,
-                oref)
+                oref, d)
             if kind in ('mixed', 'outer') and rng.random() < 0.5:
                 d.uncorrelated = True
 
@@ -1429,7 +1591,9 @@ class QueryGenerator:
         reference to the column of a FROM-less subquery reduces the outer
         join (the PlaceHolderVar is evaluated at a single relation, as far as
         the outer join reduction is concerned), so it's wrapped in coalesce()
-        except occasionally.
+        except occasionally.  The column of any subquery on the nullable side
+        of an outer join reduced to an anti join is null in all rows (see
+        hidden), so it's always wrapped then.
         """
         rng = self.rng
         for node in self.derived + self.values:
@@ -1440,14 +1604,18 @@ class QueryGenerator:
             cands = [r for r in self.from_rels if r not in node.extra_rels]
             if not cands:
                 continue
-            a = rng.choice(self.prefer_nonnullable(cands, None))
+            cands = self.prefer_nonnullable(cands, None)
+            if not cands:
+                continue
+            a = rng.choice(cands)
             ref = self.merged_refs(self.refs([]), [(a, None)])
             self.nclauses += 1
             self.begin_clause(a, a)
             x = ref(a, rng.choice(a.cols()).name)
             y = self.ref(node, 'v', [])
-            if isinstance(node, Values) and \
-                    rng.random() >= self.p['nullable_ok']:
+            if (isinstance(node, Values) and
+                    rng.random() >= self.p['nullable_ok']) or \
+                    self.hidden(node, None):
                 y = 'coalesce(%s, %d)' % (y, rng.randint(0, 10))
             self.where.append('%s = %s' % (x, y))
             self.end_clause()
@@ -1473,13 +1641,14 @@ class QueryGenerator:
 
     def connecting_clause(self, join, equi=False):
         rng = self.rng
-        left = self.rels_of(join.left)
-        right = self.rels_of(join.right)
+        left = self.unhidden(self.rels_of(join.left), join.left)
+        right = self.unhidden(self.rels_of(join.right), join.right)
 
         # Strict references to the nullable side of a lower outer join reduce
         # it, except for references to the non-nullable side of an outer join
         # (e.g. the clause of a left join may reference the nullable side of
-        # a lower left join on its left side).
+        # a lower left join on its left side, unless it's reduced to an anti
+        # join, see unhidden).
         strict_left = join.kind in ('inner', 'right')
         strict_right = join.kind in ('inner', 'left')
         lc = self.prefer_nonnullable(left, join.left) if strict_left else left
@@ -1597,13 +1766,16 @@ class QueryGenerator:
         Join clauses between pairs of the relations (cycles), merge- and
         hash-joinable equalities in the ON clauses of FULL joins.  The
         relations are those of the FROM clause, or of the subquery of a
-        sublink.
+        sublink.  Pairs with a relation on the nullable side of an outer join
+        reduced to an anti join below the clause are skipped (see unhidden).
         """
         if len(rels) < 2:
             return
         for a, b in self.extra_pairs(rels):
             join = self.lca(a.leaf, b.leaf)
             if join is None:
+                if self.hidden(a, None) or self.hidden(b, None):
+                    continue
                 ref = self.extra_refs(self.refs([]), a, b, None)
                 if ref is None:
                     continue
@@ -1615,31 +1787,37 @@ class QueryGenerator:
                 continue
             if a not in self.rels_of(join.left):
                 a, b = b, a
+            left = self.unhidden(self.rels_of(join.left), join.left)
+            right = self.unhidden(self.rels_of(join.right), join.right)
+            if a not in left or b not in right:
+                continue
             ref = self.extra_refs(self.refs(self.chain(join)), a, b, join)
             if ref is None:
                 continue
             # as in connecting_clause
             strict_left = join.kind in ('inner', 'right')
             strict_right = join.kind in ('inner', 'left')
-            third = self.third_rel(self.rels_of(join.left), (a,), strict_left,
-                                   join.left)
-            fourth = self.third_rel(self.rels_of(join.right), (b,),
-                                    strict_right, join.right)
+            third = self.third_rel(left, (a,), strict_left, join.left)
+            fourth = self.third_rel(right, (b,), strict_right, join.right)
             join.quals.append(self.join_clause(a, b, ref, third, fourth,
                                                equi=(join.kind == 'full')))
 
     def add_lateral_clauses(self):
         """
         Correlation of the LATERAL subqueries (the first one referencing the
-        anchor relations).  The correlation of a LATERAL derived table goes
-        into its WHERE clause (there's none for a derived table correlated
-        only through its extra column).
+        anchor relations), never referencing the nullable side of an outer
+        join reduced to an anti join outside them (see unhidden).  The
+        correlation of a LATERAL derived table goes into its WHERE clause
+        (there's none for a derived table correlated only through its extra
+        column).
         """
         rng = self.rng
         for rel in self.from_rels:
             if rel.kind != 'lateral':
                 continue
             scope = self.chain(rel.leaf)
+            anchor = self.unhidden(rel.anchor, rel.leaf)
+            visible = self.unhidden(rel.visible, rel.leaf)
 
             def lref(r, col, rel=rel, scope=scope):
                 if r is rel:
@@ -1647,9 +1825,9 @@ class QueryGenerator:
                 return self.outer_ref(r, col, scope)
 
             for i in range(1 if rng.random() < 0.7 else 2):
-                other = rng.choice(rel.anchor if i == 0 else rel.visible)
-                third = self.third_rel(rel.visible, (other,), False)
-                fourth = self.third_rel(rel.visible, (other, third), False)
+                other = rng.choice(anchor if i == 0 else visible)
+                third = self.third_rel(visible, (other,), False)
+                fourth = self.third_rel(visible, (other, third), False)
                 rel.quals.append(self.join_clause(rel, other, lref, third,
                                                   fourth, own=rel))
 
@@ -1658,6 +1836,8 @@ class QueryGenerator:
                 continue
             scope = self.chain(d)
             inner = self.rels_of(d.child)
+            anchor = self.unhidden(d.anchor, d)
+            visible = self.unhidden(d.visible, d)
 
             def dref(r, col, d=d, scope=scope, inner=inner):
                 if r in inner:
@@ -1667,24 +1847,26 @@ class QueryGenerator:
                 return self.ref(r, col, scope)
 
             for i in range(1 if rng.random() < 0.7 else 2):
-                other = rng.choice(d.anchor if i == 0 else d.visible)
+                other = rng.choice(anchor if i == 0 else visible)
                 a = rng.choice(self.prefer_nonnullable(inner, d.child))
-                third = self.third_rel(d.visible, (other,), False)
-                fourth = self.third_rel(d.visible, (other, third), False)
+                third = self.third_rel(visible, (other,), False)
+                fourth = self.third_rel(visible, (other, third), False)
                 ref = self.merged_refs(dref, [(a, d.child)])
                 d.quals.append(self.join_clause(a, other, ref, third, fourth))
 
     def semi_kind(self):
         """
-        A random kind of sublink, EXISTS or IN (semi join) or NOT EXISTS
-        (anti join).  Without semijoins (antijoins), it's always NOT EXISTS
+        A random kind of sublink, EXISTS or IN (semi join) or NOT EXISTS or
+        NOT IN (anti join, or a SubPlan for NOT IN, see not_in_nulls).
+        Without semijoins (antijoins), it's always NOT EXISTS or NOT IN
         (EXISTS or IN).
         """
-        kind = self.rng.choice(['exists', 'exists', 'not exists', 'in'])
-        if kind == 'not exists' and not self.antijoins:
-            return 'exists'
-        if kind != 'not exists' and not self.semijoins:
-            return 'not exists'
+        kind = self.rng.choice(['exists', 'exists', 'not exists', 'in',
+                                'not in'])
+        if not self.antijoins:
+            return kind.replace('not ', '')
+        if not self.semijoins and not kind.startswith('not '):
+            return 'not ' + kind
         return kind
 
     def split_blocks(self, rels, parent):
@@ -1750,10 +1932,11 @@ class QueryGenerator:
     def add_semi_blocks(self):
         """
         Sublinks pulled up as semi and anti joins: the join trees of their
-        subqueries (with join clauses as for the FROM clause), where to put
-        them (see place_block), and once they're all in place, the
-        correlation in the WHERE clauses of the subqueries (see correlate),
-        and the comparison of the IN sublinks (see in_sublink).  Strict
+        subqueries (with join clauses as for the FROM clause, and outer joins
+        reduced to anti joins, see choose_anti_targets), where to put them
+        (see place_block), and once they're all in place, the correlation in
+        the WHERE clauses of the subqueries (see correlate), and the
+        comparison of the IN and NOT IN sublinks (see in_sublink).  Strict
         references to the nullable side of an outer join within the subquery
         (or below the place the sublink is pulled up to) would reduce it, so
         the sublinks reference such relations only occasionally (non-strictly
@@ -1763,10 +1946,12 @@ class QueryGenerator:
         """
         self.split_blocks(list(self.semi_rels), None)
         places = []
-        for block in self.blocks:
+        for i, block in enumerate(self.blocks):
             joins = []
             block.tree = self.build_tree(block.rels, joins, True)
             self.block_joins.extend(joins)
+            with self.side_rng('anti/block/%d' % i):
+                self.choose_anti_targets(joins, block.quals)
             self.connect_joins(joins)
             self.add_extra_clauses(block.rels)
             host, scope, root = self.place_block(block)
@@ -1775,8 +1960,10 @@ class QueryGenerator:
 
         for i, block in enumerate(self.blocks):
             scope, root = places[i]
-            # the sublinks nested in WHERE go after the other quals
-            sublinks, block.quals = block.quals, []
+            # the sublinks nested in WHERE go after the other quals (the list
+            # is the same, the IS NULL quals of anti joins go there later)
+            sublinks = block.quals[:]
+            del block.quals[:]
             avail = self.from_rels if root is None else self.rels_of(root)
             avail = self.prefer_nonnullable(avail, root)
             inner = self.prefer_nonnullable(block.rels, block.tree)
@@ -1787,8 +1974,9 @@ class QueryGenerator:
                     ref, lambda r, block=block, root=root:
                     self.nullable_within(
                         r, block.tree if r.block is block else root))
-            if block.kind == 'in':
-                self.in_sublink(block, i, avail, inner, ref, root, sublinks)
+            if block.kind in ('in', 'not in'):
+                self.in_sublink(block, i, avail, inner, ref, scope, root,
+                                sublinks)
             else:
                 self.correlate(block, avail, inner, ref, root)
             self.keep_nullable(block)
@@ -1803,7 +1991,8 @@ class QueryGenerator:
         a third relation of the subquery and a fourth relation outside.
         """
         rng = self.rng
-        corr = [(a, b) for a in block.rels for b in avail
+        corr = [(a, b) for a in self.unhidden(block.rels, block.tree)
+                for b in avail
                 if self.p['dense'] and rng.random() < self.p['dense']]
         for i in range(len(corr) or (1 if rng.random() < 0.7 else 2)):
             if corr:
@@ -1815,11 +2004,12 @@ class QueryGenerator:
             oref = self.merged_refs(ref, [(b, root), (fourth, root)])
             block.quals.append(self.join_clause(a, b, oref, third, fourth))
 
-    def in_sublink(self, block, index, avail, inner, ref, root, sublinks):
+    def in_sublink(self, block, index, avail, inner, ref, scope, root,
+                   sublinks):
         """
-        The comparison of the IN sublink: expressions of the relations
-        outside (avail), compared to columns of the relations of the
-        subquery (preferably inner), by = (IN, the same as = ANY), or by
+        The comparison of the IN (NOT IN) sublink: expressions of the
+        relations outside (avail), compared to columns of the relations of
+        the subquery (preferably inner), by = (IN, the same as = ANY), or by
         another operator, a.x < ANY (SELECT c.x ...), with which the planner
         can't unique-ify the subquery.  A composite IN compares multiple
         expressions, preferably of different relations, (a.x, b.y) IN
@@ -1835,9 +2025,10 @@ class QueryGenerator:
         pull_up_sublinks would put the correlation below a semi or anti join,
         and the planner would not pull up the subquery then.  Without
         composite, the IN sublinks compare a single expression, without
-        correlated, they're not correlated.  The other expressions and the
-        correlation are generated using separate random number generators,
-        so that the queries are the same otherwise.
+        correlated, they're not correlated.  The other expressions, the
+        correlation and the nulls of NOT IN (see not_in_nulls) are generated
+        using separate random number generators, so that the queries are the
+        same otherwise.
         """
         rng = self.rng
         x = rng.random()
@@ -1856,6 +2047,117 @@ class QueryGenerator:
         if self.correlated_in and correlate and not sublinks:
             with self.side_rng('in/%d/correlation' % index):
                 self.correlate(block, avail, inner, ref, root)
+        block.in_cols = ['%s.%s' % (r.alias, c) for r, c in block.in_targets]
+        if block.kind == 'not in':
+            with self.side_rng('in/%d/nulls' % index):
+                self.not_in_nulls(block, scope, root)
+
+    def not_in_nulls(self, block, scope, root):
+        """
+        The planner turns NOT IN into an anti join only if it proves that
+        the compared expressions and the columns of the subquery are not
+        null (and the operator is a btree or hash one, not <>), as a NOT IN
+        with a null in the subquery is never true (and with a null compared
+        expression only for an empty subquery).  For most NOT IN sublinks
+        (nonnull), the expressions that the planner can't prove not null
+        (see provable) are wrapped in coalesce() with a constant, and the
+        columns of the subquery are either wrapped too, or restricted by IS
+        NOT NULL in its WHERE clause (the planner checks those, and the quals
+        of inner joins).  Otherwise one of the expressions is made nullable
+        (unless it already is), a column the planner can't prove not null,
+        or wrapped in nullif() if there's no such column, so that the
+        sublink is a SubPlan (with the subquery planned separately).
+        """
+        rng = self.rng
+        block.nonnull = rng.random() < 0.67
+        exprs = block.in_exprs
+        proved = [self.never_null(e) or self.provable(r, c, scope, root)
+                  for e, (r, c) in zip(exprs, block.in_outer)]
+        if not block.nonnull:
+            if all(proved):
+                i = rng.below(len(exprs))
+                rel = block.in_outer[i][0]
+                cols = [c.name for c in rel.cols()
+                        if not self.provable(rel, c.name, scope, root)]
+                if cols:
+                    exprs[i] = self.ref(rel, rng.choice(cols), scope)
+                else:
+                    exprs[i] = 'nullif(%s, %d)' % (exprs[i],
+                                                   rng.randint(0, 10))
+            return
+        if block.in_op == '<>':
+            block.in_op = '='
+        for i, ok in enumerate(proved):
+            if not ok:
+                exprs[i] = 'coalesce(%s, %d)' % (exprs[i], rng.randint(0, 10))
+        for i, (a, y) in enumerate(block.in_targets):
+            col = self.column(a, y)
+            if col is not None and not col.nullable and \
+                    not self.nulled(a.leaf, None):
+                continue
+            if rng.random() < 0.5:
+                block.quals.append('%s IS NOT NULL' % block.in_cols[i])
+            else:
+                block.in_cols[i] = 'coalesce(%s, %d)' % (block.in_cols[i],
+                                                         rng.randint(0, 10))
+
+    @staticmethod
+    def column(rel, name):
+        """The column of the table of the relation (None if no such)."""
+        for c in rel.table.columns:
+            if c.name == name:
+                return c
+        return None
+
+    def provable(self, rel, col, scope, root):
+        """
+        Can the planner prove the column of the relation not null, when
+        referenced by the NOT IN sublink (from within the derived tables
+        scope, below the subtree root)?  Only a NOT NULL column of a table,
+        referenced directly (pull_up_sublinks runs before the subqueries are
+        pulled up), and not on the nullable side of an outer join.
+        """
+        if rel.kind == 'plain':
+            if len(self.chain(rel.leaf)) != len(scope):
+                return False
+        elif rel.kind != 'semi':
+            return False
+        c = self.column(rel, col)
+        return c is not None and not c.nullable and \
+            not self.nulled(rel.leaf, root)
+
+    @staticmethod
+    def coalesce_args(expr):
+        """The arguments of the coalesce() call (None if expr is not one)."""
+        if not expr.startswith('coalesce(') or not expr.endswith(')'):
+            return None
+        args = []
+        depth = 0
+        start = len('coalesce(')
+        for i in range(start, len(expr) - 1):
+            if expr[i] == '(':
+                depth += 1
+            elif expr[i] == ')':
+                depth -= 1
+                if depth < 0:
+                    return None
+            elif expr[i] == ',' and depth == 0:
+                args.append(expr[start:i].strip())
+                start = i + 1
+        if depth != 0:
+            return None
+        args.append(expr[start:-1].strip())
+        return args
+
+    def never_null(self, expr):
+        """
+        Is the expression a constant, or coalesce() with such an argument
+        (e.g. a non-strict reference to a relation, or a merged column)?
+        """
+        if re.fullmatch(r'-?\d+', expr):
+            return True
+        args = self.coalesce_args(expr)
+        return args is not None and any(self.never_null(a) for a in args)
 
     def in_column(self, block, avail, inner, ref, root, flavor, used):
         """
@@ -1906,6 +2208,7 @@ class QueryGenerator:
                 y = rng.choice([c for c in a.cols() if c.name not in taken]
                                or a.cols()).name
         block.in_exprs.append(oref(outer, x))
+        block.in_outer.append((outer, x))
         block.in_targets.append((a, y))
         self.end_clause()
 
@@ -1963,21 +2266,24 @@ class QueryGenerator:
         Join clauses in the WHERE clause of the subquery of the sublink,
         referencing the nullable side of each left or right join in it, when
         it's a single relation (non-strictly, so that the join is not
-        reduced), and a random other relation of the subquery.  Otherwise the
-        planner would remove the join, when the relation is not referenced
-        above it, and the join clauses match a unique index (the query has
-        the target list referencing all relations for that, the subquery
-        does not).
+        reduced), and a random other relation of the subquery (not hidden,
+        see unhidden).  Otherwise the planner would remove the join, when the
+        relation is not referenced above it, and the join clauses match a
+        unique index (the query has the target list referencing all
+        relations for that, the subquery does not).  The joins reduced to
+        anti joins are not removed (the IS NULL quals reference them).
         """
         ref = self.nonstrict_refs(
             self.refs([]), lambda r: self.nullable_within(r, block.tree))
+        others = self.unhidden(block.rels, block.tree)
         for join in self.nodes(block.tree):
             if not isinstance(join, Join) or \
-                    join.kind not in ('left', 'right'):
+                    join.kind not in ('left', 'right') or \
+                    join.anti is not None:
                 continue
             side = join.right if join.kind == 'left' else join.left
             if isinstance(side, Leaf):
-                other = self.rng.choice([r for r in block.rels
+                other = self.rng.choice([r for r in others
                                          if r is not side.rel])
                 block.quals.append(self.join_clause(side.rel, other, ref))
 
@@ -1988,7 +2294,8 @@ class QueryGenerator:
         join (so that the join is not reduced), otherwise into the WHERE
         clause (of the query, of the derived table, or of the subquery of the
         sublink).  Restrictions on relations under FULL joins are put above
-        them (see filter_place).
+        them (see filter_place), but not above those reduced to anti joins
+        with the relations on the nullable side.
         """
         rng = self.rng
         for rel in self.from_rels + self.semi_rels:
@@ -2001,6 +2308,8 @@ class QueryGenerator:
                         lambda c, a=rel.alias: '%s.%s' % (a, c)))
                 else:
                     host, ref = self.filter_place(rel)
+                    if host is None:
+                        continue
                     host.append(self.restriction(
                         [c for c in rel.cols() if c.lo < c.hi] or
                         rel.table.columns,
@@ -2026,13 +2335,19 @@ class QueryGenerator:
         Where to put a restriction on the relation (the quals), and the
         references for it.  Occasionally that's the WHERE clause of the query
         (of the subquery of the sublink, for a relation in a sublink), which
-        may reduce outer joins.  The ON clauses of FULL joins have only
-        merge- and hash-joinable equalities, so a restriction on a relation
-        under a FULL join is put above it, and references merged columns
-        (see merged_refs), so that the FULL join is not reduced.
+        may reduce outer joins (except those reduced to anti joins).  The ON
+        clauses of FULL joins have only merge- and hash-joinable equalities,
+        so a restriction on a relation under a FULL join is put above it, and
+        references merged columns (see merged_refs), so that the FULL join is
+        not reduced.  Except above a FULL join reduced to an anti join, with
+        the relation on its nullable side (see hidden): the relation is null
+        in all rows there, so the restriction would test the merged column of
+        the other side (e.g. IS NULL on a NOT NULL column, false), or nulls.
+        There's no place for the restriction then (None).
         """
         top = self.where if rel.block is None else rel.block.quals
-        if self.rng.random() < self.p['nullable_ok']:
+        if self.rng.random() < self.p['nullable_ok'] and \
+                not self.hidden(rel, None):
             return top, self.refs([])
         node = rel.leaf
         while node.parent is not None:
@@ -2045,6 +2360,9 @@ class QueryGenerator:
                     (parent.kind == 'right' and node is parent.left):
                 return parent.quals, self.merged_refs(
                     self.refs(self.chain(parent)), [(rel, node)])
+            if parent.anti is not None and \
+                    getattr(parent, parent.anti) is node:
+                return None, None
             node = parent
         return top, self.merged_refs(self.refs([]), [(rel, None)])
 
@@ -2079,6 +2397,8 @@ class QueryGenerator:
         self.wrap_derived()
         self.choose_lateral_derived()
         self.choose_leaf_kinds()
+        with self.side_rng('anti/from'):
+            self.choose_anti_targets(self.joins, self.where)
         self.add_values()
         self.choose_derived_extra()
         self.connect_joins(self.joins)
@@ -2088,6 +2408,7 @@ class QueryGenerator:
         self.add_semi_blocks()
         self.add_filters()
         self.add_phv_clauses()
+        self.add_anti_quals()
 
         # reference a column of each relation, so that joins are not removed,
         # and the extra columns of subqueries under outer joins
@@ -2125,9 +2446,12 @@ class QueryGenerator:
             'functions': sum(1 for r in self.from_rels
                              if r.kind == 'function'),
             'semi_joins': sum(1 for b in self.blocks
-                              if b.kind != 'not exists'),
+                              if not b.kind.startswith('not ')),
             'anti_joins': sum(1 for b in self.blocks
-                              if b.kind == 'not exists'),
+                              if b.kind == 'not exists' or b.nonnull),
+            'subplans': sum(1 for b in self.blocks
+                            if b.kind == 'not in' and not b.nonnull),
+            'outer_anti_joins': sum(1 for j in joins if j.anti is not None),
             'derived': len(self.derived),
             'wrappers': sum(1 for r in self.from_rels if r.kind == 'wrapper'),
             'self_joins': len(tables) - len(set(tables)),
@@ -2166,16 +2490,19 @@ class QueryGenerator:
         The inner joins at the top of its join tree are sometimes written as
         a FROM list (see from_items).
         """
-        if block.kind == 'in':
+        tail = ')'
+        if block.kind in ('in', 'not in'):
             lhs = ', '.join(block.in_exprs)
             if len(block.in_exprs) > 1:
                 lhs = '(%s)' % lhs
             if block.in_op == '=':
-                head = '%s IN (' % lhs
-            else:
+                head = '%s %s (' % (lhs, block.kind.upper())
+            elif block.kind == 'in':
                 head = '%s %s ANY (' % (lhs, block.in_op)
-            target = ', '.join('%s.%s' % (r.alias, c)
-                               for r, c in block.in_targets)
+            else:
+                head = 'NOT (%s %s ANY (' % (lhs, block.in_op)
+                tail = '))'
+            target = ', '.join(block.in_cols)
         else:
             head = '%s (' % block.kind.upper()
             target = '1'
@@ -2188,7 +2515,7 @@ class QueryGenerator:
                                            self.render_leaf(block.tree.rel))
             if quals:
                 sql += ' WHERE %s' % ' AND '.join(quals)
-            return sql + ')'
+            return sql + tail
         c = col + len(head)
         pad = ' ' * c
         sql = '%sSELECT %s\n%sFROM %s' % (
@@ -2197,7 +2524,7 @@ class QueryGenerator:
         for i, q in enumerate(quals):
             sql += '\n%s%s' % (pad, '  AND ' if i else 'WHERE ')
             sql += self.render_qual(q, c + 6)
-        return sql + ')'
+        return sql + tail
 
     def render_leaf(self, rel):
         t = rel.table
@@ -3249,10 +3576,11 @@ def parse_args(argv):
                    'more than two relations (e.g. t1.a + t2.b = t3.c)')
     g.add_argument('--no-semijoin', dest='semijoins', action='store_false',
                    help='do not generate semi joins (EXISTS and IN '
-                   'sublinks are NOT EXISTS instead)')
+                   'sublinks are NOT EXISTS and NOT IN instead)')
     g.add_argument('--no-antijoin', dest='antijoins', action='store_false',
-                   help='do not generate anti joins (NOT EXISTS sublinks '
-                   'are EXISTS instead)')
+                   help='do not generate anti joins (NOT EXISTS and NOT IN '
+                   'sublinks are EXISTS and IN instead, and no outer joins '
+                   'are reduced to anti joins by IS NULL)')
     g.add_argument('--no-correlated', dest='correlated',
                    action='store_false',
                    help='do not generate correlated IN and ANY sublinks '

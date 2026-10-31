@@ -57,10 +57,11 @@ Options:
                 two relations (e.g. t1.a + t2.b = t3.c)
     --no-semijoin
                 do not generate semi joins (EXISTS and IN sublinks are NOT
-                EXISTS instead)
+                EXISTS and NOT IN instead)
     --no-antijoin
-                do not generate anti joins (NOT EXISTS sublinks are EXISTS
-                instead)
+                do not generate anti joins (NOT EXISTS and NOT IN sublinks are
+                EXISTS and IN instead, and no outer joins are reduced to anti
+                joins by IS NULL)
     --no-correlated
                 do not generate correlated IN and ANY sublinks (only the
                 compared expressions reference the relations outside the
@@ -166,10 +167,12 @@ query are random:
     (a LATERAL derived table is then sometimes correlated only by v, with
     no WHERE clause); v is referenced in the target list, and in join
     clauses in WHERE
-  - EXISTS, NOT EXISTS, IN and ANY sublinks (composite and correlated IN
-    too), in WHERE and in ON clauses (pulled up as semi and anti joins), with
-    subqueries joining one or more relations, and sublinks nested in them
-    (see below)
+  - EXISTS, NOT EXISTS, IN, NOT IN and ANY sublinks (composite and
+    correlated IN too), in WHERE and in ON clauses (pulled up as semi and
+    anti joins, except for NOT IN with nullable expressions), with subqueries
+    joining one or more relations, and sublinks nested in them (see below)
+  - outer joins reduced to anti joins by IS NULL quals, e.g. LEFT JOIN b
+    ON ... WHERE b.id IS NULL (see below)
   - a random number of join clauses: foreign key joins, joins on the id
     columns (equivalence classes of many relations), equalities, expressions
     (also of both relations on one side, a.x + b.z = b.y), inequalities, OR
@@ -202,11 +205,12 @@ separate join problem).  The WHERE clause of a subquery also references the
 relation on the nullable side of each of its left and right joins (when
 that's a single relation) by a non-strict join clause, e.g. coalesce(a.x,
 constant) = b.y, so that the planner does not remove the join.  With
---no-semijoin, the EXISTS and IN sublinks are replaced by NOT EXISTS, with
---no-antijoin, the NOT EXISTS sublinks are replaced by EXISTS (the queries
-are the same otherwise, except that with --no-semijoin, the random choices
-following an IN sublink differ), and with both options, there are no
-sublinks.
+--no-semijoin, the EXISTS and IN sublinks are replaced by NOT EXISTS and NOT
+IN (the queries are the same otherwise, except for the nulls of NOT IN, see
+below).  With --no-antijoin, the NOT EXISTS and NOT IN sublinks are replaced
+by EXISTS and IN, and no outer joins are reduced to anti joins (see below),
+so the queries with such outer joins differ otherwise too.  With both
+options, there are no sublinks.
 
 IN sublinks compare one or more expressions of the relations outside the
 subquery to the columns it returns.  A composite IN compares expressions of
@@ -225,6 +229,37 @@ and so it would not pull up the subquery).  With --no-composite, the IN
 sublinks compare a single expression, with --no-correlated, they are not
 correlated (the queries are the same otherwise, except that derived tables
 may expose fewer columns).
+
+NOT IN sublinks are generated like IN, but the planner turns NOT IN into an
+anti join only if it proves that neither the compared expressions nor the
+columns returned by the subquery are null (NOT IN with a null in the
+subquery is never true), and the operator is a btree or hash one (not <>).
+It proves that e.g. for constants, coalesce() with a non-null argument, NOT
+NULL columns of tables (not on the nullable side of an outer join, and
+referenced directly, not through subqueries), and columns restricted by IS
+NOT NULL in the WHERE clause of the subquery.  For most NOT IN sublinks, the
+expressions it can't prove not null are wrapped in coalesce(expr, constant),
+and so are the returned columns, or they are restricted by IS NOT NULL, so
+that the planner turns the sublink into an anti join.  The other NOT IN
+sublinks compare a nullable expression (or nullif(expr, constant)), and
+remain SubPlans, with the subquery planned separately (as a separate join
+problem).
+
+Some left and right joins (and FULL joins, with --full-joins) are reduced to
+anti joins by the planner, because of an IS NULL qual above the join,
+testing a NOT NULL column (or the whole row) of a relation on its nullable
+side (on a random side of a FULL join), e.g. t1 LEFT JOIN t2 ON (...) WHERE
+t2.id IS NULL.  The qual is in the WHERE clause (of the query, of a derived
+table, or of the subquery of a sublink), or in the ON clause of an inner join
+above the outer join, or of the lowest outer join with it on its nullable
+side (the planner does not pass the quals above that join down to it).  The
+relations on the nullable side are null in all rows above the join, so the
+clauses above it (and the LATERAL subqueries and functions outside it) do
+not reference them, except for a few non-strict references, e.g.
+coalesce(t2.x, constant).  A strict reference would make the planner reduce
+the outer join to an inner join instead (and the IS NULL qual to false), or
+it would never be true (e.g. in the ON clause of an outer join above it, on
+the preserved side, so that the outer join would never match).
 
 The joins of a query are either sparse or dense (by default, both kinds of
 queries are generated, --sparse or --dense generates only one kind).  In
@@ -257,10 +292,11 @@ side of a FULL join from above (in WHERE, or in the ON clause of an inner
 join) would make the planner reduce the FULL join to a left or inner join,
 so such clauses usually reference merged columns, coalesce(a.x, b.y), like
 the columns merged by FULL JOIN ... USING.  That includes restrictions on the
-relations under FULL joins, which are put above them.  Sublinks are not put
-into the ON clauses of FULL joins (they would not be pulled up), and LATERAL
-subqueries do not reference the left side of a FULL join (that's not
-allowed).
+relations under FULL joins, which are put above them (except for those on
+the nullable side of FULL joins reduced to anti joins, see above).  Sublinks
+are not put into the ON clauses of FULL joins (they would not be pulled up),
+and LATERAL subqueries do not reference the left side of a FULL join (that's
+not allowed).
 
 The benchmark sets
 
@@ -268,7 +304,8 @@ The benchmark sets
     that each query is planned as a single join problem of all its relations
     (all the subqueries and sublinks are pulled up, the FROM-less subqueries
     are removed, and the LATERAL subqueries planned separately contain a
-    single table), unless the query has FULL joins
+    single table), unless the query has FULL joins, or NOT IN sublinks
+    planned as SubPlans (see above)
   - geqo = off, so that the standard join search is used for any number of
     relations, and with --geqo also geqo_threshold = 2 (see below)
   - lindp.min_relations = 2, so that LinDP++ is used for any join problem
@@ -302,8 +339,10 @@ the other GEQO parameters).
 With --verify, the queries planned successfully by LinDP++ are planned once
 more with client_min_messages = debug1, and the join_problems column lists
 the sizes of the join problems planned by LinDP++, in the order of planning
-(e.g. "12" for a single problem of 12 relations, or "2+7" for a FULL join of
-two tables, and a problem of the FULL join and six other relations).
+(e.g. "12" for a single problem of 12 relations, "2+7" for a FULL join of
+two tables, and a problem of the FULL join and six other relations, or "3+9"
+for a NOT IN SubPlan with a subquery of three relations, and a problem of
+the other nine relations).
 
 
 Results
@@ -328,8 +367,15 @@ The CSV file has a row for each query, with the columns:
                                 the joins in sublinks)
     lateral                     number of LATERAL subqueries and functions
     functions                   number of functions in FROM
-    semi_joins, anti_joins      number of (NOT) EXISTS / IN / ANY sublinks
+    semi_joins                  number of EXISTS / IN / ANY sublinks
                                 (including the nested ones)
+    anti_joins                  number of NOT EXISTS sublinks, and of NOT
+                                IN sublinks turned into anti joins
+    subplans                    number of NOT IN sublinks planned as
+                                SubPlans (comparing nullable expressions)
+    outer_anti_joins            number of outer joins reduced to anti joins
+                                by IS NULL quals (also counted as left,
+                                right or full joins)
     derived                     number of subqueries wrapping joins
     wrappers                    number of subqueries wrapping a table
     self_joins                  number of duplicate tables

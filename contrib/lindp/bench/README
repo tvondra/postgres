@@ -12,7 +12,7 @@ Usage:
 
     SEED        seed for the random number generator
     RELATIONS   number of relations joined by each query (at least 2)
-    QUERIES     number of queries
+    QUERIES     number of queries (planned by each worker, see --workers)
 
 For example, to plan 100 queries joining 12 relations each:
 
@@ -24,6 +24,8 @@ number of relations (and the --min-rows, --max-rows, --no-full-joins,
 --no-composite, --sparse and --dense options), and do not depend on the
 Python version.  Query K is the same no matter how many queries are
 generated, so a run with more queries extends a run with fewer queries.
+With --workers, the queries of each worker are determined by the worker
+number too (see Workers).
 
 The tool requires Python 3.8 or later and psycopg2 (only --dry-run works
 without psycopg2).  The -h, -p, -U and -d options are passed to libpq (as in
@@ -42,7 +44,8 @@ Options:
                 file, "-" for stdout
     --log FILE  write all the statements executed (schema, settings and
                 queries) into the file, with timestamps, results and server
-                messages, "-" for stdout
+                messages, "-" for stdout (with --workers, the statements of
+                worker W > 1 are written into FILE.W)
     --generate-reproducers
                 write a standalone SQL script reproducing each failed query
                 (error, crash or hang) into TIMESTAMP-SEQ.sql, in the current
@@ -80,6 +83,10 @@ Options:
     --geqo      plan the queries with GEQO instead of the standard join search
                 (for join problems of any size), cannot be used with
                 --lindp-only
+    --workers N
+                number of workers planning queries in parallel, each with its
+                own connection, and planning QUERIES different queries
+                (default: 1, see Workers)
     --timeout SECS
                 statement_timeout for planning a query (default: 60), 0
                 disables the timeout
@@ -350,7 +357,9 @@ Results
 
 The CSV file has a row for each query, with the columns:
 
-    seed, relations, query      the parameters, and query number
+    seed, relations, worker, query
+                                the parameters, the worker (1 without
+                                --workers) and the query number
     standard_status             ok, error, timeout, crash, hang or skipped
     standard_cost               total cost of the plan
     standard_rows               estimated number of rows
@@ -455,3 +464,37 @@ the number of relations need to be set accordingly (e.g. no more than about
 the standard join search is skipped, so that LinDP++ can be tested with
 larger join problems, and with --geqo, it's replaced by GEQO, which can plan
 large join problems too.
+
+
+Workers
+-------
+
+With --workers N, the queries are planned by N workers in parallel, each in a
+thread with its own connection.  Each worker plans QUERIES queries (so a run
+plans N * QUERIES queries), determined by the seed, the number of relations,
+the number of the worker (1 .. N) and the query number.  Worker 1 plans the
+same queries as a run without --workers, and the queries of a worker do not
+depend on N, so a run with more workers extends a run with fewer workers.
+Worker 1 also creates the schema, before the workers start planning.
+
+The rows of the workers are interleaved in the CSV file (the worker column
+identifies the worker), and so are the queries in the --sql script (labeled
+by the worker and the query number, with --dry-run ordered by the worker).
+Each worker writes its own --log, worker 1 into FILE (including the
+statements creating the schema) and worker W > 1 into FILE.W, so --log -
+cannot be used with --workers.  The reproducers of all the workers are
+numbered in the order of the failures.
+
+A crash of a backend makes the postmaster terminate the backends of the other
+workers too.  Their queries did not fail, so the workers reconnect and plan
+the queries again, and a query is recorded as a crash only when its backend
+is terminated this way ten times in a row.  This relies on the WARNING the
+backends report when terminated, recognized only in English (lc_messages).
+When a worker fails (e.g. when it cannot reconnect), all the workers stop,
+and the benchmark fails.  On Ctrl-C, the workers cancel the running
+statements and stop (Ctrl-C again exits without waiting for them).
+
+The workers compete for the CPUs, so the planning times are higher than
+without --workers (especially with more workers than CPUs), and timeouts are
+more likely.  The memory the standard join search needs for large join
+problems is multiplied by the number of workers.

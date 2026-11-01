@@ -28,6 +28,7 @@ import re
 import select
 import shlex
 import sys
+import threading
 import time
 
 try:
@@ -48,7 +49,7 @@ DEFAULT_SAMPLE_ROWS = 30000
 MAX_STATISTICS_TARGET = 10000
 
 CSV_FIELDS = [
-    'seed', 'relations', 'query',
+    'seed', 'relations', 'worker', 'query',
     'standard_status', 'standard_cost', 'standard_rows',
     'standard_planning_ms',
     'lindp_status', 'lindp_cost', 'lindp_rows', 'lindp_planning_ms',
@@ -62,8 +63,13 @@ CSV_FIELDS = [
 ]
 
 
+# serializes the messages of the workers (with --workers)
+log_lock = threading.Lock()
+
+
 def log(msg):
-    print(msg, file=sys.stderr, flush=True)
+    with log_lock:
+        print(msg, file=sys.stderr, flush=True)
 
 
 class Random(random.Random):
@@ -439,7 +445,8 @@ JOIN_KEYWORDS = {'inner': 'JOIN', 'left': 'LEFT JOIN', 'right': 'RIGHT JOIN',
 
 
 class Query:
-    def __init__(self, num, sql, nrels, features):
+    def __init__(self, worker, num, sql, nrels, features):
+        self.worker = worker
         self.num = num
         self.sql = sql
         self.nrels = nrels
@@ -568,9 +575,10 @@ class QueryGenerator:
 
     def __init__(self, schema, seed, nrels, num, full_joins=True,
                  complex_clauses=True, density=None, semijoins=True,
-                 antijoins=True, correlated=True, composite=True):
+                 antijoins=True, correlated=True, composite=True, worker=1):
         self.schema = schema
         self.nrels = nrels
+        self.worker = worker
         self.num = num
         self.full_joins = full_joins
         self.complex_clauses = complex_clauses
@@ -578,7 +586,13 @@ class QueryGenerator:
         self.antijoins = antijoins
         self.correlated_in = correlated
         self.composite_in = composite
-        self.rng_key = 'lindp-bench/%d/%d/query/%d' % (seed, nrels, num)
+        # each worker generates different queries (worker 1 the same as
+        # without --workers)
+        if worker == 1:
+            self.rng_key = 'lindp-bench/%d/%d/query/%d' % (seed, nrels, num)
+        else:
+            self.rng_key = ('lindp-bench/%d/%d/worker/%d/query/%d'
+                            % (seed, nrels, worker, num))
         if density is None:
             density = Random('%s/density' % self.rng_key).choice(['sparse',
                                                                   'dense'])
@@ -2460,7 +2474,7 @@ class QueryGenerator:
             'max_join_pairs': len(rels) * (len(rels) - 1) // 2,
             'filters': self.nfilters,
         }
-        return Query(self.num, sql, len(rels), features)
+        return Query(self.worker, self.num, sql, len(rels), features)
 
     # -- rendering ----------------------------------------------------------
 
@@ -2631,10 +2645,11 @@ class QueryGenerator:
 
 def generate_query(schema, seed, nrels, num, full_joins=True,
                    complex_clauses=True, density=None, semijoins=True,
-                   antijoins=True, correlated=True, composite=True):
+                   antijoins=True, correlated=True, composite=True, worker=1):
     return QueryGenerator(schema, seed, nrels, num, full_joins,
                           complex_clauses, density, semijoins,
-                          antijoins, correlated, composite).generate()
+                          antijoins, correlated, composite,
+                          worker).generate()
 
 
 # ---------------------------------------------------------------------------
@@ -2643,6 +2658,17 @@ def generate_query(schema, seed, nrels, num, full_joins=True,
 
 # how long to wait for the server to accept connections after a crash
 RECONNECT_TIMEOUT = 300
+
+# How many times to try a statement whose backend was terminated, because
+# the server restarted after a crash (e.g. of the backend of another worker).
+ATTEMPTS = 10
+
+# how often the workers check whether to stop, while waiting for the server
+STOP_POLL = 0.1
+
+# the message to the backends terminated because another process crashed
+CRASH_OF_ANOTHER_PROCESS = ('terminating connection because of crash of '
+                            'another server process')
 
 
 class Fatal(Exception):
@@ -2758,19 +2784,38 @@ def connection_params(args):
     return params
 
 
+# the Session running a statement in the thread (for wait_callback)
+current = threading.local()
+
+
+def wait_callback(conn):
+    """
+    The wait callback of psycopg2.  It's global, so it calls the wait method
+    of the Session running a statement in the thread (with --workers, each
+    worker runs its Session in its own thread).
+    """
+    current.session.wait(conn)
+
+
 class Session:
     """
     A database connection (psycopg2).  The statements are executed with a
     wait callback (the "green" mode of psycopg2), which waits for the server
     only until the deadline of the statement (to detect hangs), and cancels
     the statement on Ctrl-C.  The messages from the server (notices and
-    errors) are collected for each statement.
+    errors) are collected for each statement.  With --workers, each worker
+    has its own Session (the first one is also used to create the schema),
+    and the workers are stopped by the stop event (on Ctrl-C, which only the
+    main thread receives, or when a worker fails).
     """
 
-    def __init__(self, args, settings):
+    def __init__(self, args, settings, worker=1):
         self.args = args
         self.settings = settings    # statements run after connecting
         self.warmup = []            # statements run after the settings
+        self.worker = worker        # number of the worker (with --workers)
+        self.stop = None            # threading.Event stopping the worker
+        self.abandoned = False      # the worker did not stop, still running
         self.log = None             # StatementLog (--log)
         self.conn = None
         self.pid = None
@@ -2780,8 +2825,8 @@ class Session:
     def wait(self, conn):
         """
         The wait callback, raising Hang if the server does not respond until
-        the deadline.  On Ctrl-C, cancel the statement (psycopg2 closes the
-        connection when the callback fails).
+        the deadline.  On Ctrl-C (or when the worker is stopped), cancel the
+        statement (psycopg2 closes the connection when the callback fails).
         """
         try:
             while True:
@@ -2793,6 +2838,10 @@ class Session:
                     wait = self.deadline - time.monotonic()
                     if wait <= 0:
                         raise Hang()
+                if self.stop is not None:
+                    self.check_stop()
+                    if wait is None or wait > STOP_POLL:
+                        wait = STOP_POLL
                 if state == psycopg2.extensions.POLL_WRITE:
                     select.select([], [conn.fileno()], [], wait)
                 else:
@@ -2804,11 +2853,28 @@ class Session:
                 pass                # e.g. still connecting
             raise
 
+    def check_stop(self):
+        """
+        Raise KeyboardInterrupt when the worker should stop (only the main
+        thread gets KeyboardInterrupt on Ctrl-C).
+        """
+        if self.stop is not None and self.stop.is_set():
+            raise KeyboardInterrupt()
+
+    def sleep(self, secs):
+        """Sleep, but stop sleeping when the worker should stop."""
+        if self.stop is None:
+            time.sleep(secs)
+        elif self.stop.wait(secs):
+            raise KeyboardInterrupt()
+
     def start(self):
         """Open the connection, raise ConnectionLost if that fails."""
+        self.check_stop()
         self.note('%s connecting' % timestamp())
         self.pid = None
-        psycopg2.extensions.set_wait_callback(self.wait)
+        current.session = self
+        psycopg2.extensions.set_wait_callback(wait_callback)
         start = time.monotonic()
         try:
             self.conn = psycopg2.connect(**connection_params(self.args))
@@ -2833,12 +2899,14 @@ class Session:
         seconds.  The statement is logged (commented out if it should not be
         replayed).
         """
+        self.check_stop()
         if self.conn is None:
             raise ConnectionLost('')
         self.conn.notices.clear()
         if self.log is not None:
             self.log.statement(sql, self.pid, replay)
             self.log.check()
+        current.session = self
         start = time.monotonic()
         self.deadline = start + timeout if timeout else None
         try:
@@ -2910,7 +2978,7 @@ class Session:
                             if m.strip()]
                     raise Fatal('could not connect: %s'
                                 % ('; '.join(msgs) or 'connection lost'))
-                time.sleep(1)
+                self.sleep(1)
 
     def init_session(self):
         check = ("(SELECT vartype FROM pg_settings "
@@ -2932,16 +3000,24 @@ class Session:
 
     def reconnect(self):
         self.close()
-        time.sleep(1)               # let the postmaster notice a crash
+        self.sleep(1)               # let the postmaster notice a crash
         self.connect(retry=True)
 
     def check_reconnect(self, sql, timeout=None):
-        """Like check, but reconnect if the connection was lost before."""
-        try:
-            return self.check(sql, timeout)
-        except ConnectionLost:
-            self.reconnect()
-            return self.check(sql, timeout)
+        """
+        Like check, but reconnect if the connection was lost before (the
+        server may restart again before the statement, after a crash of the
+        backend of another worker).
+        """
+        attempt = 1
+        while True:
+            try:
+                return self.check(sql, timeout)
+            except ConnectionLost:
+                if attempt == ATTEMPTS:
+                    raise
+                attempt += 1
+                self.reconnect()
 
     def recover(self):
         """
@@ -2965,6 +3041,10 @@ PLANNERS = ('standard', 'lindp')
 # failures of the planners reproduced with --generate-reproducers (not
 # timeouts)
 REPRODUCED = ('error', 'crash', 'hang')
+
+# serializes the outputs of the workers (with --workers): the rows of the CSV
+# file, the queries in the SQL script, and the results in the Summary
+output_lock = threading.Lock()
 
 
 def session_settings(args, schema):
@@ -3022,16 +3102,20 @@ def crash_message(messages):
     return one_line(lines[0] if lines else 'connection lost')
 
 
-def run_statement(session, sql, timeout, restore=True):
+def run_statement(session, sql, timeout):
     """
     Run a statement, returning (status, Result or error message).  After a
-    crash or a hang, the session is restored, unless restore is false (the
-    caller has to call restore_session then).
+    crash or a hang, the caller has to restore the session (restore_session).
+    The status is "terminated" when the backend was terminated because
+    another server process crashed (e.g. the backend of another worker), not
+    because of the statement.
     """
     try:
         r = session.execute(sql, timeout)
     except ConnectionLost as e:
         status, error = 'crash', crash_message(e.messages)
+        if CRASH_OF_ANOTHER_PROCESS in e.messages:
+            status = 'terminated'
     except Hang:
         status, error = 'hang', 'no response in %d seconds' % timeout
     else:
@@ -3039,17 +3123,38 @@ def run_statement(session, sql, timeout, restore=True):
             return 'ok', r
         status = 'timeout' if r.sqlstate == '57014' else 'error'
         return status, one_line('%s: %s' % (r.sqlstate, r.error))
-    if restore:
-        restore_session(session, status)
     return status, error
 
 
 def restore_session(session, status):
     """Reconnect after a crash, or recover from a hang."""
-    if status == 'crash':
+    if status in ('crash', 'terminated'):
         session.reconnect()
     elif status == 'hang':
         session.recover()
+
+
+def run_explain(session, setup, sql, watchdog):
+    """
+    Run the setup statements, and then the EXPLAIN planning a query (by
+    run_statement, the caller has to restore the session after a crash or a
+    hang).  When the backend is terminated because of a crash of another
+    server process, the query did not fail, so reconnect and plan it again
+    (at most ATTEMPTS times, then it's a crash).
+    """
+    attempt = 1
+    while True:
+        for s in setup:
+            session.check_reconnect(s, watchdog)
+        status, r = run_statement(session, sql, watchdog)
+        if status != 'terminated':
+            return status, r
+        if attempt == ATTEMPTS:
+            return 'crash', r
+        attempt += 1
+        session.note('the backend was terminated because of a crash of '
+                     'another server process, planning the query again')
+        session.reconnect()
 
 
 def planner_sql(args, planner):
@@ -3076,10 +3181,8 @@ def plan_query(session, query, planner, watchdog):
     """
     res = {'status': 'ok', 'cost': None, 'rows': None, 'ms': None,
            'error': ''}
-    for sql in planner_sql(session.args, planner):
-        session.check_reconnect(sql, watchdog)
-    status, r = run_statement(session, explain_sql(query), watchdog,
-                              restore=False)
+    status, r = run_explain(session, planner_sql(session.args, planner),
+                            explain_sql(query), watchdog)
     if status != 'ok':
         res['status'], res['error'] = status, r
         return res
@@ -3108,11 +3211,12 @@ def verify_query(session, query, watchdog):
     Sizes of the join problems planned by LinDP++, from the DEBUG1 messages
     listing the linearizations (each join problem lists linearization 0).
     """
-    for sql in planner_sql(session.args, 'lindp'):
-        session.check_reconnect(sql, watchdog)
-    session.check_reconnect('SET client_min_messages = debug1', watchdog)
-    status, r = run_statement(session, 'EXPLAIN\n' + query.sql, watchdog)
+    setup = planner_sql(session.args, 'lindp') + \
+        ['SET client_min_messages = debug1']
+    status, r = run_explain(session, setup, 'EXPLAIN\n' + query.sql,
+                            watchdog)
     if status in ('crash', 'hang'):
+        restore_session(session, status)
         return status               # reconnected, with the original settings
     session.check_reconnect('SET client_min_messages = %s'
                             % session.min_messages, watchdog)
@@ -3152,9 +3256,13 @@ class Summary:
 
     def report(self):
         args = self.args
-        res = self.results
-        out = ['lindp_bench: seed %d, %d relations, %d of %d queries planned'
-               % (args.seed, args.relations, len(res), args.queries)]
+        # a copy, abandoned workers (see run_workers) may still add results
+        res = list(self.results)
+        out = ['lindp_bench: seed %d, %d relations%s, %d of %d queries '
+               'planned' % (args.seed, args.relations,
+                            ', %d workers' % args.workers
+                            if args.workers > 1 else '',
+                            len(res), args.queries * args.workers)]
         both = [(s, l) for s, l, _ in res
                 if s['status'] == 'ok' and l['status'] == 'ok']
         if args.lindp_only:
@@ -3254,8 +3362,11 @@ def prepare_schema(session, schema, setup, fingerprint, args):
 
 
 def description(args):
-    return 'seed %d, %d relations, %d queries%s%s%s%s%s%s%s' \
-        % (args.seed, args.relations, args.queries,
+    queries = '%d queries' % args.queries
+    if args.workers > 1:
+        queries = '%d workers x %s' % (args.workers, queries)
+    return 'seed %d, %d relations, %s%s%s%s%s%s%s%s' \
+        % (args.seed, args.relations, queries,
            '' if args.full_joins else ', no FULL joins',
            '' if args.complex_clauses else ', no complex clauses',
            ', %s joins' % args.density if args.density else '',
@@ -3282,8 +3393,15 @@ def write_sql_header(out, args, schema, setup, fingerprint, settings):
     out.flush()
 
 
-def write_sql_query(out, query):
-    out.write('-- query %d\n%s;\n\n' % (query.num, query.sql))
+def query_label(args, query):
+    """The query number, and the worker (with --workers)."""
+    if args.workers > 1:
+        return 'worker %d, query %d' % (query.worker, query.num)
+    return 'query %d' % query.num
+
+
+def write_sql_query(out, args, query):
+    out.write('-- %s\n%s;\n\n' % (query_label(args, query), query.sql))
     out.flush()
 
 
@@ -3304,7 +3422,8 @@ class Reproducers:
         self.timestamp = int(time.time())
         self.seq = 0
         self.files = []             # names of the scripts written
-        self.query = None           # number of the query of the last script
+        self.last = {}              # worker => (query, script) of last script
+        self.lock = threading.Lock()
 
     def create(self):
         """Create the next (empty) script, never overwriting a file."""
@@ -3324,19 +3443,23 @@ class Reproducers:
         both planners fail, the second one is added to the script of the
         first one).  Returns the name of the script.
         """
-        new = self.query != query.num
-        if new:
-            self.files.append(self.create())
-            self.query = query.num
-        with open(self.files[-1], 'a') as out:
+        with self.lock:
+            num, name = self.last.get(query.worker, (None, None))
+            new = num != query.num
             if new:
-                out.write('-- lindp_bench reproducer: query %d (%s)\n'
+                name = self.create()
+                self.files.append(name)
+                self.last[query.worker] = (query.num, name)
+        with open(name, 'a') as out:
+            if new:
+                out.write('-- lindp_bench reproducer: %s (%s)\n'
                           '--\n'
                           '-- Creates the schema (dropping it first), loads '
                           'lindp, sets the benchmark\n'
                           '-- settings, and plans the query with each '
                           'planner that failed.\n\n'
-                          % (query.num, description(self.args)))
+                          % (query_label(self.args, query),
+                             description(self.args)))
                 write_sql_setup(out, self.schema, self.setup,
                                 self.fingerprint, self.settings)
             out.write('-- %s: %s (%s)\n' % (planner, res['status'],
@@ -3346,10 +3469,10 @@ class Reproducers:
             for sql in planner_sql(self.args, planner) + [explain_sql(query)]:
                 out.write('%s;\n' % sql)
             out.write('\n')
-        return self.files[-1]
+        return name
 
 
-def progress_line(args, num, std, lin, reproducer=None):
+def progress_line(args, query, std, lin, reproducer=None):
     parts = []
     for name, r in (('standard', std), ('lindp', lin)):
         if r['status'] == 'skipped':
@@ -3363,7 +3486,8 @@ def progress_line(args, num, std, lin, reproducer=None):
         parts.append('ratio %.4f' % ratio)
     if reproducer is not None:
         parts.append('reproducer %s' % reproducer)
-    return 'query %d/%d: %s' % (num, args.queries, ', '.join(parts))
+    return '%s/%d: %s' % (query_label(args, query), args.queries,
+                          ', '.join(parts))
 
 
 def run_queries(args, session, schema, writer, output, sqlfile, summary,
@@ -3373,10 +3497,12 @@ def run_queries(args, session, schema, writer, output, sqlfile, summary,
         query = generate_query(schema, args.seed, args.relations, num,
                                args.full_joins, args.complex_clauses,
                                args.density, args.semijoins, args.antijoins,
-                               args.correlated, args.composite)
+                               args.correlated, args.composite,
+                               session.worker)
         if sqlfile is not None:
-            write_sql_query(sqlfile, query)
-        session.note('query %d/%d' % (num, args.queries))
+            with output_lock:
+                write_sql_query(sqlfile, args, query)
+        session.note('%s/%d' % (query_label(args, query), args.queries))
 
         # alternate the order, so that neither planner benefits from caching
         res = {}
@@ -3399,7 +3525,8 @@ def run_queries(args, session, schema, writer, output, sqlfile, summary,
 
         ratio = cost_ratio(std, lin)
         row = {
-            'seed': args.seed, 'relations': args.relations, 'query': num,
+            'seed': args.seed, 'relations': args.relations,
+            'worker': session.worker, 'query': num,
             'standard_status': std['status'],
             'standard_cost': fmt(std['cost']),
             'standard_rows': fmt(std['rows'], 0),
@@ -3414,28 +3541,112 @@ def run_queries(args, session, schema, writer, output, sqlfile, summary,
             'lindp_error': lin['error'],
         }
         row.update(query.features)
-        writer.writerow(row)
-        output.flush()
-        summary.add(std, lin, problems)
-        progress(session, progress_line(args, num, std, lin, reproducer))
+        with output_lock:
+            writer.writerow(row)
+            output.flush()
+            summary.add(std, lin, problems)
+        progress(session, progress_line(args, query, std, lin, reproducer))
 
 
-def write_log_header(slog, args):
+def write_log_header(slog, args, worker=1):
     slog.write('-- lindp_bench: %s\n'
                '-- command: %s\n'
                '-- started %s\n'
-               '--\n'
+               % (description(args), args.command, timestamp()))
+    if args.workers > 1:
+        slog.write('-- worker %d of %d%s\n'
+                   % (worker, args.workers,
+                      '' if worker == 1 else
+                      ' (the schema is set up by worker 1, in %s)' % args.log))
+    slog.write('--\n'
                '-- The statements executed by lindp_bench, each with the '
                'time and backend\n'
-               '-- PID, the result and the server messages.\n'
-               % (description(args), args.command, timestamp()))
+               '-- PID, the result and the server messages.\n')
+
+
+def worker_log(args, worker):
+    """The --log file of a worker (worker 1 uses the file itself)."""
+    return args.log if worker == 1 else '%s.%d' % (args.log, worker)
+
+
+# the exceptions failing the run (or a worker), see failure_message
+FAILURES = (ConnectionLost, Hang, Fatal, OSError)
+
+
+def failure_message(e):
+    if isinstance(e, ConnectionLost):
+        return 'connection lost: %s' % crash_message(e.messages)
+    if isinstance(e, Hang):
+        return 'no response from the server'
+    return str(e)
+
+
+def run_workers(args, sessions, schema, writer, output, sqlfile, summary,
+                reproducers):
+    """
+    Run the queries of each session in a separate thread (with --workers).
+    When a worker fails, the other workers are stopped, and the failure of
+    the first failed worker is returned (None if all the workers finished).
+    When interrupted, the workers are stopped (and abandoned when
+    interrupted again), and the KeyboardInterrupt is raised again.
+    """
+    stop = threading.Event()
+    failures = []                   # (worker, message), in order of failure
+    errors = []                     # unexpected exceptions of the workers
+
+    def work(session):
+        try:
+            run_queries(args, session, schema, writer, output, sqlfile,
+                        summary, reproducers)
+        except KeyboardInterrupt:
+            pass                    # stopped
+        except FAILURES as e:
+            msg = failure_message(e)
+            with output_lock:
+                failures.append((session.worker, msg))
+            session.note('lindp_bench: worker %d: %s' % (session.worker, msg))
+            stop.set()
+        except BaseException as e:
+            errors.append(e)
+            stop.set()
+
+    threads = []
+    for s in sessions:
+        s.stop = stop
+        t = threading.Thread(target=work, args=(s,),
+                             name='worker %d' % s.worker, daemon=True)
+        threads.append(t)
+        t.start()
+    try:
+        for t in threads:
+            while t.is_alive():
+                t.join(0.5)
+    except KeyboardInterrupt:
+        stop.set()
+        log('lindp_bench: stopping the workers (interrupt again to exit '
+            'immediately)')
+        try:
+            for t in threads:
+                while t.is_alive():
+                    t.join(0.5)
+        except KeyboardInterrupt:
+            for s, t in zip(sessions, threads):
+                s.abandoned = t.is_alive()
+        raise
+    if errors:
+        raise errors[0]
+    if failures:
+        return 'worker %d: %s' % failures[0]
+    return None
 
 
 def run(args, schema, setup, fingerprint, settings):
     output_name = args.output
     sqlfile = None
     output = None
-    session = Session(args, settings)
+    sessions = [Session(args, settings, worker)
+                for worker in range(1, args.workers + 1)]
+    session = sessions[0]           # also creates the schema
     reproducers = None
     if args.generate_reproducers:
         reproducers = Reproducers(args, schema, setup, fingerprint, settings)
@@ -3444,18 +3655,23 @@ def run(args, schema, setup, fingerprint, settings):
     interrupted = False
     try:
         if args.log is not None:
-            session.log = StatementLog(sys.stdout if args.log == '-'
-                                       else open(args.log, 'w'))
-            write_log_header(session.log, args)
+            for s in sessions:
+                name = worker_log(args, s.worker)
+                s.log = StatementLog(sys.stdout if name == '-'
+                                     else open(name, 'w'))
+                write_log_header(s.log, args, s.worker)
         if args.sql is not None:
             sqlfile = sys.stdout if args.sql == '-' else open(args.sql, 'w')
             write_sql_header(sqlfile, args, schema, setup, fingerprint,
                              settings)
-        session.connect()
+        for s in sessions:
+            s.connect()
         prepare_schema(session, schema, setup, fingerprint, args)
-        session.warmup = warmup_sql(schema)
-        for sql in session.warmup:
-            session.check(sql)
+        warmup = warmup_sql(schema)
+        for s in sessions:
+            s.warmup = warmup
+            for sql in warmup:
+                s.check(sql)
 
         if output_name == '-':
             output = sys.stdout
@@ -3464,17 +3680,17 @@ def run(args, schema, setup, fingerprint, settings):
         writer = csv.DictWriter(output, CSV_FIELDS, lineterminator='\n')
         writer.writeheader()
         output.flush()
-        run_queries(args, session, schema, writer, output, sqlfile, summary,
-                    reproducers)
+        if args.workers == 1:
+            run_queries(args, session, schema, writer, output, sqlfile,
+                        summary, reproducers)
+        else:
+            failure = run_workers(args, sessions, schema, writer, output,
+                                  sqlfile, summary, reproducers)
     except KeyboardInterrupt:
         interrupted = True
         failure = 'interrupted'
-    except ConnectionLost as e:
-        failure = 'connection lost: %s' % crash_message(e.messages)
-    except Hang:
-        failure = 'no response from the server'
-    except (Fatal, OSError) as e:
-        failure = str(e)
+    except FAILURES as e:
+        failure = failure_message(e)
 
     if summary.results or (reproducers is not None and reproducers.files):
         report = summary.report()
@@ -3486,6 +3702,10 @@ def run(args, schema, setup, fingerprint, settings):
     if sqlfile is not None and sqlfile is not sys.stdout:
         sqlfile.close()
 
+    # the abandoned workers may still use their sessions (and logs)
+    for s in sessions[1:]:
+        if not s.abandoned:
+            s.close()
     if failure is None and args.drop:
         try:
             session.check('DROP SCHEMA %s CASCADE' % schema.name)
@@ -3493,15 +3713,17 @@ def run(args, schema, setup, fingerprint, settings):
         except (ConnectionLost, Hang, Fatal) as e:
             failure = 'could not drop schema %s: %s' % (schema.name, e)
 
-    session.close()
+    if not session.abandoned:
+        session.close()
     if failure is not None:
         log('lindp_bench: %s' % failure)
         session.note('lindp_bench: %s' % failure)
-    if session.log is not None:
-        session.log.close()
-        if failure is None and session.log.error is not None:
-            failure = session.log.error
-            log('lindp_bench: %s' % failure)
+    for s in sessions:
+        if s.log is not None and not s.abandoned:
+            s.log.close()
+            if failure is None and s.log.error is not None:
+                failure = s.log.error
+                log('lindp_bench: %s' % failure)
     if failure is not None:
         return 130 if interrupted else 1
     return 0
@@ -3539,7 +3761,9 @@ def parse_args(argv):
                    help='seed for the random number generator')
     p.add_argument('relations', type=int_arg(2),
                    help='number of relations joined by each query')
-    p.add_argument('queries', type=int_arg(1), help='number of queries')
+    p.add_argument('queries', type=int_arg(1),
+                   help='number of queries (planned by each worker, see '
+                   '--workers)')
 
     g = p.add_argument_group('connection options')
     g.add_argument('-h', '--host', help='database server host or socket '
@@ -3559,7 +3783,9 @@ def parse_args(argv):
     g.add_argument('--log', metavar='FILE',
                    help='write all the statements executed (schema, '
                    'settings, queries) into the file, with timestamps, '
-                   'results and server messages, "-" for stdout')
+                   'results and server messages, "-" for stdout (with '
+                   '--workers, the statements of worker W > 1 are written '
+                   'into FILE.W)')
     g.add_argument('--generate-reproducers', action='store_true',
                    help='write a standalone SQL script reproducing each '
                    'failed query (error, crash or hang) into '
@@ -3606,6 +3832,10 @@ def parse_args(argv):
                    help='plan the queries with GEQO instead of the standard '
                    'join search (for join problems of any size), cannot be '
                    'used with --lindp-only')
+    g.add_argument('--workers', type=int_arg(1), default=1, metavar='N',
+                   help='number of workers planning queries in parallel, '
+                   'each with its own connection, and planning QUERIES '
+                   'different queries (default: 1)')
     g.add_argument('--timeout', type=int_arg(0), default=60, metavar='SECS',
                    help='statement_timeout for planning a query, 0 disables '
                    'it (default: 60)')
@@ -3652,10 +3882,16 @@ def parse_args(argv):
     if args.output is None:
         args.output = 'lindp_bench_%d_%d_%d.csv' % (args.seed, args.relations,
                                                     args.queries)
+    if args.log == '-' and args.workers > 1:
+        p.error('--log cannot be written to stdout with --workers (each '
+                'worker writes its own log)')
     files = [(opt, name) for opt, name in (('--output', args.output),
                                            ('--sql', args.sql),
                                            ('--log', args.log))
              if name is not None]
+    if args.log is not None:
+        files += [('--log (worker %d)' % worker, worker_log(args, worker))
+                  for worker in range(2, args.workers + 1)]
     if sum(1 for _, name in files if name == '-') > 1:
         p.error('only one of --output, --sql and --log can be written to '
                 'stdout')
@@ -3687,13 +3923,12 @@ def main(argv=None):
 
     out = sys.stdout if args.sql in (None, '-') else open(args.sql, 'w')
     write_sql_header(out, args, schema, setup, fingerprint, settings)
-    for num in range(1, args.queries + 1):
-        write_sql_query(out, generate_query(schema, args.seed, args.relations,
-                                            num, args.full_joins,
-                                            args.complex_clauses,
-                                            args.density, args.semijoins,
-                                            args.antijoins, args.correlated,
-                                            args.composite))
+    for worker in range(1, args.workers + 1):
+        for num in range(1, args.queries + 1):
+            write_sql_query(out, args, generate_query(
+                schema, args.seed, args.relations, num, args.full_joins,
+                args.complex_clauses, args.density, args.semijoins,
+                args.antijoins, args.correlated, args.composite, worker))
     if out is not sys.stdout:
         out.close()
     return 0

@@ -3349,22 +3349,63 @@ def comment_sql(schema, fingerprint):
     return "COMMENT ON SCHEMA %s IS '%s'" % (schema.name, fingerprint)
 
 
-def prepare_schema(session, schema, setup, fingerprint, args):
-    """Create the schema, unless it exists already (with the same data)."""
+class Barrier:
+    """
+    A point the workers wait at until all of them arrive.  Unlike
+    threading.Barrier (broken by a timeout), the waiting workers keep
+    checking whether to stop (on Ctrl-C, or when another worker fails).
+    """
+
+    def __init__(self, parties):
+        self.parties = parties
+        self.arrived = 0
+        self.lock = threading.Lock()
+        self.done = threading.Event()
+
+    def wait(self, session, msg=None):
+        """Wait for the other workers, reporting msg if any did not arrive."""
+        with self.lock:
+            self.arrived += 1
+            last = self.arrived == self.parties
+        if last:
+            self.done.set()
+            return
+        if msg is not None:
+            progress(session, msg)
+        while not self.done.wait(STOP_POLL):
+            session.check_stop()
+
+
+def prepare_schema(session, schema, setup, fingerprint, args, loaded):
+    """
+    Create the schema, unless it exists already (with the same data).
+
+    With --workers, the workers create their schemas concurrently, but wait
+    for each other (the loaded Barrier) after loading the data, before
+    creating the indexes and vacuuming the tables.  VACUUM marks a page as
+    all-visible only if its rows are visible to all the running transactions,
+    so a transaction of another worker that started before the data were
+    loaded (e.g. loading its own data) could make relallvisible, and so the
+    costs, differ between runs.  After the barrier, all the transactions of
+    the workers start after all the data were loaded.  The workers using an
+    existing schema wait too.
+    """
+    label = 'worker %d: ' % session.worker if args.workers > 1 else ''
     comment = session.value("obj_description(oid, 'pg_namespace')",
                             "FROM pg_namespace WHERE nspname = '%s'"
                             % schema.name)
     if comment == fingerprint and not args.recreate:
-        progress(session, 'using existing schema %s' % schema.name)
+        progress(session, '%susing existing schema %s' % (label, schema.name))
         session.note('statements creating the schema (not executed):\n\n'
                      + '\n'.join('%s;' % sql for sql in
                                  setup + [comment_sql(schema, fingerprint)]))
+        loaded.wait(session)
         return
     if comment is not None:
-        progress(session, 'dropping schema %s' % schema.name)
+        progress(session, '%sdropping schema %s' % (label, schema.name))
         session.check('DROP SCHEMA %s CASCADE' % schema.name)
-    progress(session, 'creating schema %s (%d tables, %d rows)'
-             % (schema.name, len(schema.tables),
+    progress(session, '%screating schema %s (%d tables, %d rows)'
+             % (label, schema.name, len(schema.tables),
                 sum(t.rows for t in schema.tables)))
     rows = dict((t.name, t.rows) for t in schema.tables)
     session.check('SET statement_timeout = 0')
@@ -3374,14 +3415,28 @@ def prepare_schema(session, schema, setup, fingerprint, args):
         m = re.match(r'INSERT INTO (\w+)', sql)
         if m:
             name = m.group(1)
-            progress(session, '  loading %s (%d rows)' % (name, rows[name]))
+            progress(session, '%s  loading %s (%d rows)'
+                     % (label, name, rows[name]))
             loading = True
         elif loading and not sql.startswith('SELECT setseed'):
-            progress(session, '  creating indexes, vacuuming and analyzing')
+            # (reached by all the workers creating a schema, schema_sql
+            # always vacuums the tables after loading them)
+            loaded.wait(session, '%s  waiting for the other workers to load '
+                        'their data' % label)
+            progress(session, '%s  creating indexes, vacuuming and analyzing'
+                     % label)
             loading = False
         session.check(sql)
     session.check(comment_sql(schema, fingerprint))
     for sql in session.settings:
+        session.check(sql)
+
+
+def prepare_worker(args, session, ws, loaded):
+    """Prepare the schema of a worker, and load the catalog caches."""
+    prepare_schema(session, ws.schema, ws.setup, ws.fingerprint, args, loaded)
+    session.warmup = warmup_sql(ws.schema)
+    for sql in session.warmup:
         session.check(sql)
 
 
@@ -3619,24 +3674,28 @@ def failure_message(e):
     return str(e)
 
 
-def run_workers(args, sessions, schemas, writer, output, sqlfile, summary,
-                reproducers):
+def run_workers(args, sessions, schemas, task):
     """
-    Run the queries of each session (on the schema of its worker) in a
-    separate thread (with --workers).  When a worker fails, the other workers
-    are stopped, and the failure of the first failed worker is returned (None
-    if all the workers finished).  When interrupted, the workers are stopped
-    (and abandoned when interrupted again), and the KeyboardInterrupt is
-    raised again.
+    Run task(session, ws) for each session and the WorkerSchema of its
+    worker.  Without --workers, the task runs in the main thread (and the
+    failures are raised).  With --workers, each worker runs it in a separate
+    thread (all started at once).  When a worker fails, the other workers
+    are stopped, and the failure of the first failed worker is returned
+    (None if all the workers finished).  When interrupted, the workers are
+    stopped (and abandoned when interrupted again), and the KeyboardInterrupt
+    is raised again.
     """
+    if args.workers == 1:
+        task(sessions[0], schemas[0])
+        return None
+
     stop = threading.Event()
     failures = []                   # (worker, message), in order of failure
     errors = []                     # unexpected exceptions of the workers
 
     def work(session, ws):
         try:
-            run_queries(args, session, ws.schema, writer, output, sqlfile,
-                        summary, reproducers)
+            task(session, ws)
         except KeyboardInterrupt:
             pass                    # stopped
         except FAILURES as e:
@@ -3703,29 +3762,25 @@ def run(args, schemas):
             write_sql_header(sqlfile, args, schemas)
         for s in sessions:
             s.connect()
-        # create the schemas one at a time (each in the session of its
-        # worker), before planning any queries, so that concurrent
-        # transactions do not affect the VACUUM (and the statistics)
-        for s, ws in zip(sessions, schemas):
-            prepare_schema(s, ws.schema, ws.setup, ws.fingerprint, args)
-        for s, ws in zip(sessions, schemas):
-            s.warmup = warmup_sql(ws.schema)
-            for sql in s.warmup:
-                s.check(sql)
+        # create the schemas (concurrently with --workers), before planning
+        # any queries
+        loaded = Barrier(args.workers)
+        failure = run_workers(
+            args, sessions, schemas,
+            lambda s, ws: prepare_worker(args, s, ws, loaded))
 
-        if output_name == '-':
-            output = sys.stdout
-        else:
-            output = open(output_name, 'w', newline='')
-        writer = csv.DictWriter(output, CSV_FIELDS, lineterminator='\n')
-        writer.writeheader()
-        output.flush()
-        if args.workers == 1:
-            run_queries(args, session, schemas[0].schema, writer, output,
-                        sqlfile, summary, reproducers)
-        else:
-            failure = run_workers(args, sessions, schemas, writer, output,
-                                  sqlfile, summary, reproducers)
+        if failure is None:
+            if output_name == '-':
+                output = sys.stdout
+            else:
+                output = open(output_name, 'w', newline='')
+            writer = csv.DictWriter(output, CSV_FIELDS, lineterminator='\n')
+            writer.writeheader()
+            output.flush()
+            failure = run_workers(
+                args, sessions, schemas,
+                lambda s, ws: run_queries(args, s, ws.schema, writer, output,
+                                          sqlfile, summary, reproducers))
     except KeyboardInterrupt:
         interrupted = True
         failure = 'interrupted'

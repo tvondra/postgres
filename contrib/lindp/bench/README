@@ -481,9 +481,15 @@ lindp_bench_SEED_RELATIONS_wW.  The schema and the queries of a worker do
 not depend on N, so a run with more workers extends a run with fewer
 workers.
 
-The schemas are created one at a time, before the workers start planning, so
-that concurrent transactions do not affect the statistics (see Schema and
-data).  --recreate and --drop apply to the schemas of all the workers.
+The workers start at once, and create their schemas concurrently (the progress
+messages are labeled by the worker).  They wait for each other after loading
+the data, before creating the indexes and vacuuming the tables: VACUUM marks a
+page as all-visible only if its rows are visible to all the running
+transactions, so the transactions of the other workers still loading their
+data could make relallvisible, and so the costs, differ between runs (see
+Schema and data).  The workers start planning the queries only once all the
+schemas are ready.  --recreate and --drop apply to the schemas of all the
+workers.
 
 The rows of the workers are interleaved in the CSV file (the worker column
 identifies the worker), and so are the queries in the --sql script (labeled
@@ -508,5 +514,5 @@ statements and stop (Ctrl-C again exits without waiting for them).
 The workers compete for the CPUs, so the planning times are higher than
 without --workers (especially with more workers than CPUs), and timeouts are
 more likely.  The memory the standard join search needs for large join
-problems is multiplied by the number of workers, and so are the size of the
-schemas and the time to create them.
+problems is multiplied by the number of workers, and so is the size of the
+schemas (and the work to create them).

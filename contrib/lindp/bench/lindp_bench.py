@@ -183,14 +183,22 @@ def maybe_nulls(rng, expr):
     return expr, False
 
 
-def generate_schema(seed, nrels, min_rows, max_rows):
+def generate_schema(seed, nrels, min_rows, max_rows, worker=1):
     """
     Generate the tables t1 .. tN, with an id column (usually the primary key),
     foreign keys referencing other tables (t<K>_id), attribute columns a<K>
     with a random number of distinct values, and a pad column.  The table
-    sizes are distributed log-uniformly between min_rows and max_rows.
+    sizes are distributed log-uniformly between min_rows and max_rows.  With
+    --workers, each worker has its own schema (worker 1 the same as without
+    --workers).
     """
-    rng = Random('lindp-bench/%d/%d/schema' % (seed, nrels))
+    if worker == 1:
+        rng = Random('lindp-bench/%d/%d/schema' % (seed, nrels))
+        name = 'lindp_bench_%d_%d' % (seed, nrels)
+    else:
+        rng = Random('lindp-bench/%d/%d/worker/%d/schema'
+                     % (seed, nrels, worker))
+        name = 'lindp_bench_%d_%d_w%d' % (seed, nrels, worker)
     tables = []
     lo, hi = math.log(min_rows), math.log(max_rows)
 
@@ -246,7 +254,7 @@ def generate_schema(seed, nrels, min_rows, max_rows):
             if (a.name, b.name) not in t.indexes:
                 t.indexes.append((a.name, b.name))
 
-    return Schema('lindp_bench_%d_%d' % (seed, nrels), tables)
+    return Schema(name, tables)
 
 
 def schema_sql(schema):
@@ -2804,9 +2812,9 @@ class Session:
     only until the deadline of the statement (to detect hangs), and cancels
     the statement on Ctrl-C.  The messages from the server (notices and
     errors) are collected for each statement.  With --workers, each worker
-    has its own Session (the first one is also used to create the schema),
-    and the workers are stopped by the stop event (on Ctrl-C, which only the
-    main thread receives, or when a worker fails).
+    has its own Session (and schema, see WorkerSchema), and the workers are
+    stopped by the stop event (on Ctrl-C, which only the main thread
+    receives, or when a worker fails).
     """
 
     def __init__(self, args, settings, worker=1):
@@ -3093,6 +3101,22 @@ def warmup_sql(schema):
     return stmts
 
 
+class WorkerSchema:
+    """
+    The schema of a worker (with --workers, each worker plans its queries on
+    its own schema), with the statements creating it, its fingerprint, and
+    the settings for planning the queries on it.
+    """
+
+    def __init__(self, args, worker=1):
+        self.worker = worker
+        self.schema = generate_schema(args.seed, args.relations,
+                                      args.min_rows, args.max_rows, worker)
+        self.setup = schema_sql(self.schema)
+        self.fingerprint = schema_fingerprint(self.setup)
+        self.settings = session_settings(args, self.schema)
+
+
 def crash_message(messages):
     """Describe a lost connection, preferably by the LinDP++ messages."""
     lines = [m.strip() for m in messages.splitlines() if m.strip()]
@@ -3376,20 +3400,34 @@ def description(args):
            '' if args.composite else ', no composite IN')
 
 
-def write_sql_setup(out, schema, setup, fingerprint, settings):
-    """The statements creating the schema, loading lindp, and the settings."""
-    out.write('DROP SCHEMA IF EXISTS %s CASCADE;\n' % schema.name)
-    for sql in setup + [comment_sql(schema, fingerprint)]:
+def write_sql_schema(out, ws):
+    """The statements creating the schema (dropping it first)."""
+    out.write('DROP SCHEMA IF EXISTS %s CASCADE;\n' % ws.schema.name)
+    for sql in ws.setup + [comment_sql(ws.schema, ws.fingerprint)]:
         out.write('%s;\n' % sql)
-    out.write("\nLOAD 'lindp';\n")
+    out.write('\n')
+
+
+def write_sql_settings(out, settings):
+    """The statements loading lindp, and the settings."""
+    out.write("LOAD 'lindp';\n")
     for sql in settings:
         out.write('%s;\n' % sql)
     out.write('\n')
 
 
-def write_sql_header(out, args, schema, setup, fingerprint, settings):
+def write_sql_header(out, args, schemas):
+    """
+    The statements creating the schemas (of all the workers), loading lindp,
+    and the settings (with --workers, those of worker 1, and each query sets
+    the search_path to the schema of its worker, see write_sql_query).
+    """
     out.write('-- lindp_bench: %s\n\n' % description(args))
-    write_sql_setup(out, schema, setup, fingerprint, settings)
+    for ws in schemas:
+        if args.workers > 1:
+            out.write('-- schema of worker %d\n' % ws.worker)
+        write_sql_schema(out, ws)
+    write_sql_settings(out, schemas[0].settings)
     out.flush()
 
 
@@ -3400,8 +3438,11 @@ def query_label(args, query):
     return 'query %d' % query.num
 
 
-def write_sql_query(out, args, query):
-    out.write('-- %s\n%s;\n\n' % (query_label(args, query), query.sql))
+def write_sql_query(out, args, query, schema):
+    out.write('-- %s\n' % query_label(args, query))
+    if args.workers > 1:
+        out.write('SET search_path = %s;\n' % schema.name)
+    out.write('%s;\n\n' % query.sql)
     out.flush()
 
 
@@ -3413,12 +3454,9 @@ class Reproducers:
     epoch) and a sequential number, skipping existing files.
     """
 
-    def __init__(self, args, schema, setup, fingerprint, settings):
+    def __init__(self, args, schemas):
         self.args = args
-        self.schema = schema
-        self.setup = setup
-        self.fingerprint = fingerprint
-        self.settings = settings
+        self.schemas = schemas      # WorkerSchema of each worker
         self.timestamp = int(time.time())
         self.seq = 0
         self.files = []             # names of the scripts written
@@ -3438,11 +3476,13 @@ class Reproducers:
 
     def add(self, query, planner, res):
         """
-        Write the script for a failure of the planner, creating the schema,
-        setting the settings and planning the query with the planner (when
-        both planners fail, the second one is added to the script of the
-        first one).  Returns the name of the script.
+        Write the script for a failure of the planner, creating the schema
+        (of the worker of the query), setting the settings and planning the
+        query with the planner (when both planners fail, the second one is
+        added to the script of the first one).  Returns the name of the
+        script.
         """
+        ws = self.schemas[query.worker - 1]
         with self.lock:
             num, name = self.last.get(query.worker, (None, None))
             new = num != query.num
@@ -3460,8 +3500,8 @@ class Reproducers:
                           'planner that failed.\n\n'
                           % (query_label(self.args, query),
                              description(self.args)))
-                write_sql_setup(out, self.schema, self.setup,
-                                self.fingerprint, self.settings)
+                write_sql_schema(out, ws)
+                write_sql_settings(out, ws.settings)
             out.write('-- %s: %s (%s)\n' % (planner, res['status'],
                                             timestamp()))
             if res['error']:
@@ -3501,7 +3541,7 @@ def run_queries(args, session, schema, writer, output, sqlfile, summary,
                                session.worker)
         if sqlfile is not None:
             with output_lock:
-                write_sql_query(sqlfile, args, query)
+                write_sql_query(sqlfile, args, query, schema)
         session.note('%s/%d' % (query_label(args, query), args.queries))
 
         # alternate the order, so that neither planner benefits from caching
@@ -3548,16 +3588,14 @@ def run_queries(args, session, schema, writer, output, sqlfile, summary,
         progress(session, progress_line(args, query, std, lin, reproducer))
 
 
-def write_log_header(slog, args, worker=1):
+def write_log_header(slog, args, ws):
     slog.write('-- lindp_bench: %s\n'
                '-- command: %s\n'
                '-- started %s\n'
                % (description(args), args.command, timestamp()))
     if args.workers > 1:
-        slog.write('-- worker %d of %d%s\n'
-                   % (worker, args.workers,
-                      '' if worker == 1 else
-                      ' (the schema is set up by worker 1, in %s)' % args.log))
+        slog.write('-- worker %d of %d, schema %s\n'
+                   % (ws.worker, args.workers, ws.schema.name))
     slog.write('--\n'
                '-- The statements executed by lindp_bench, each with the '
                'time and backend\n'
@@ -3581,22 +3619,23 @@ def failure_message(e):
     return str(e)
 
 
-def run_workers(args, sessions, schema, writer, output, sqlfile, summary,
+def run_workers(args, sessions, schemas, writer, output, sqlfile, summary,
                 reproducers):
     """
-    Run the queries of each session in a separate thread (with --workers).
-    When a worker fails, the other workers are stopped, and the failure of
-    the first failed worker is returned (None if all the workers finished).
-    When interrupted, the workers are stopped (and abandoned when
-    interrupted again), and the KeyboardInterrupt is raised again.
+    Run the queries of each session (on the schema of its worker) in a
+    separate thread (with --workers).  When a worker fails, the other workers
+    are stopped, and the failure of the first failed worker is returned (None
+    if all the workers finished).  When interrupted, the workers are stopped
+    (and abandoned when interrupted again), and the KeyboardInterrupt is
+    raised again.
     """
     stop = threading.Event()
     failures = []                   # (worker, message), in order of failure
     errors = []                     # unexpected exceptions of the workers
 
-    def work(session):
+    def work(session, ws):
         try:
-            run_queries(args, session, schema, writer, output, sqlfile,
+            run_queries(args, session, ws.schema, writer, output, sqlfile,
                         summary, reproducers)
         except KeyboardInterrupt:
             pass                    # stopped
@@ -3611,9 +3650,9 @@ def run_workers(args, sessions, schema, writer, output, sqlfile, summary,
             stop.set()
 
     threads = []
-    for s in sessions:
+    for s, ws in zip(sessions, schemas):
         s.stop = stop
-        t = threading.Thread(target=work, args=(s,),
+        t = threading.Thread(target=work, args=(s, ws),
                              name='worker %d' % s.worker, daemon=True)
         threads.append(t)
         t.start()
@@ -3640,37 +3679,38 @@ def run_workers(args, sessions, schema, writer, output, sqlfile, summary,
     return None
 
 
-def run(args, schema, setup, fingerprint, settings):
+def run(args, schemas):
     output_name = args.output
     sqlfile = None
     output = None
-    sessions = [Session(args, settings, worker)
-                for worker in range(1, args.workers + 1)]
-    session = sessions[0]           # also creates the schema
+    sessions = [Session(args, ws.settings, ws.worker) for ws in schemas]
+    session = sessions[0]
     reproducers = None
     if args.generate_reproducers:
-        reproducers = Reproducers(args, schema, setup, fingerprint, settings)
+        reproducers = Reproducers(args, schemas)
     summary = Summary(args, reproducers)
     failure = None
     interrupted = False
     try:
         if args.log is not None:
-            for s in sessions:
+            for s, ws in zip(sessions, schemas):
                 name = worker_log(args, s.worker)
                 s.log = StatementLog(sys.stdout if name == '-'
                                      else open(name, 'w'))
-                write_log_header(s.log, args, s.worker)
+                write_log_header(s.log, args, ws)
         if args.sql is not None:
             sqlfile = sys.stdout if args.sql == '-' else open(args.sql, 'w')
-            write_sql_header(sqlfile, args, schema, setup, fingerprint,
-                             settings)
+            write_sql_header(sqlfile, args, schemas)
         for s in sessions:
             s.connect()
-        prepare_schema(session, schema, setup, fingerprint, args)
-        warmup = warmup_sql(schema)
-        for s in sessions:
-            s.warmup = warmup
-            for sql in warmup:
+        # create the schemas one at a time (each in the session of its
+        # worker), before planning any queries, so that concurrent
+        # transactions do not affect the VACUUM (and the statistics)
+        for s, ws in zip(sessions, schemas):
+            prepare_schema(s, ws.schema, ws.setup, ws.fingerprint, args)
+        for s, ws in zip(sessions, schemas):
+            s.warmup = warmup_sql(ws.schema)
+            for sql in s.warmup:
                 s.check(sql)
 
         if output_name == '-':
@@ -3681,10 +3721,10 @@ def run(args, schema, setup, fingerprint, settings):
         writer.writeheader()
         output.flush()
         if args.workers == 1:
-            run_queries(args, session, schema, writer, output, sqlfile,
-                        summary, reproducers)
+            run_queries(args, session, schemas[0].schema, writer, output,
+                        sqlfile, summary, reproducers)
         else:
-            failure = run_workers(args, sessions, schema, writer, output,
+            failure = run_workers(args, sessions, schemas, writer, output,
                                   sqlfile, summary, reproducers)
     except KeyboardInterrupt:
         interrupted = True
@@ -3702,19 +3742,20 @@ def run(args, schema, setup, fingerprint, settings):
     if sqlfile is not None and sqlfile is not sys.stdout:
         sqlfile.close()
 
+    if failure is None and args.drop:
+        for s, ws in zip(sessions, schemas):
+            try:
+                s.check('DROP SCHEMA %s CASCADE' % ws.schema.name)
+                progress(s, 'dropped schema %s' % ws.schema.name)
+            except (ConnectionLost, Hang, Fatal) as e:
+                failure = 'could not drop schema %s: %s' % (ws.schema.name,
+                                                            e)
+                break
+
     # the abandoned workers may still use their sessions (and logs)
-    for s in sessions[1:]:
+    for s in sessions:
         if not s.abandoned:
             s.close()
-    if failure is None and args.drop:
-        try:
-            session.check('DROP SCHEMA %s CASCADE' % schema.name)
-            progress(session, 'dropped schema %s' % schema.name)
-        except (ConnectionLost, Hang, Fatal) as e:
-            failure = 'could not drop schema %s: %s' % (schema.name, e)
-
-    if not session.abandoned:
-        session.close()
     if failure is not None:
         log('lindp_bench: %s' % failure)
         session.note('lindp_bench: %s' % failure)
@@ -3834,8 +3875,8 @@ def parse_args(argv):
                    'used with --lindp-only')
     g.add_argument('--workers', type=int_arg(1), default=1, metavar='N',
                    help='number of workers planning queries in parallel, '
-                   'each with its own connection, and planning QUERIES '
-                   'different queries (default: 1)')
+                   'each with its own connection and schema, and planning '
+                   'QUERIES different queries (default: 1)')
     g.add_argument('--timeout', type=int_arg(0), default=60, metavar='SECS',
                    help='statement_timeout for planning a query, 0 disables '
                    'it (default: 60)')
@@ -3856,9 +3897,10 @@ def parse_args(argv):
                    metavar='N',
                    help='maximum number of rows in a table (default: 1000000)')
     g.add_argument('--recreate', action='store_true',
-                   help='recreate the schema, even if it exists already')
+                   help='recreate the schema (of each worker) even if it '
+                   'exists already')
     g.add_argument('--drop', action='store_true',
-                   help='drop the schema at the end')
+                   help='drop the schema (of each worker) at the end')
     g.add_argument('-q', '--quiet', action='store_true',
                    help='do not print the progress')
     g.add_argument('-?', '--help', action='help',
@@ -3912,23 +3954,21 @@ def main(argv=None):
         log('lindp_bench: the psycopg2 module is required (only --dry-run '
             'works without it)')
         return 1
-    schema = generate_schema(args.seed, args.relations, args.min_rows,
-                             args.max_rows)
-    setup = schema_sql(schema)
-    fingerprint = schema_fingerprint(setup)
-    settings = session_settings(args, schema)
+    schemas = [WorkerSchema(args, worker)
+               for worker in range(1, args.workers + 1)]
 
     if not args.dry_run:
-        return run(args, schema, setup, fingerprint, settings)
+        return run(args, schemas)
 
     out = sys.stdout if args.sql in (None, '-') else open(args.sql, 'w')
-    write_sql_header(out, args, schema, setup, fingerprint, settings)
-    for worker in range(1, args.workers + 1):
+    write_sql_header(out, args, schemas)
+    for ws in schemas:
         for num in range(1, args.queries + 1):
             write_sql_query(out, args, generate_query(
-                schema, args.seed, args.relations, num, args.full_joins,
+                ws.schema, args.seed, args.relations, num, args.full_joins,
                 args.complex_clauses, args.density, args.semijoins,
-                args.antijoins, args.correlated, args.composite, worker))
+                args.antijoins, args.correlated, args.composite, ws.worker),
+                ws.schema)
     if out is not sys.stdout:
         out.close()
     return 0

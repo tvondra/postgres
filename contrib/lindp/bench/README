@@ -24,8 +24,8 @@ number of relations (and the --min-rows, --max-rows, --no-full-joins,
 --no-composite, --sparse and --dense options), and do not depend on the
 Python version.  Query K is the same no matter how many queries are
 generated, so a run with more queries extends a run with fewer queries.
-With --workers, the queries of each worker are determined by the worker
-number too (see Workers).
+With --workers, the schema and the queries of each worker are determined by
+the worker number too (see Workers).
 
 The tool requires Python 3.8 or later and psycopg2 (only --dry-run works
 without psycopg2).  The -h, -p, -U and -d options are passed to libpq (as in
@@ -85,8 +85,8 @@ Options:
                 --lindp-only
     --workers N
                 number of workers planning queries in parallel, each with its
-                own connection, and planning QUERIES different queries
-                (default: 1, see Workers)
+                own connection and schema, and planning QUERIES different
+                queries (default: 1, see Workers)
     --timeout SECS
                 statement_timeout for planning a query (default: 60), 0
                 disables the timeout
@@ -99,17 +99,18 @@ Options:
                 check the number and sizes of the join problems
     --min-rows N, --max-rows N
                 range of the table sizes (default: 1 - 1000000)
-    --recreate  recreate the schema, even if it exists already
-    --drop      drop the schema at the end
+    --recreate  recreate the schema (of each worker) even if it exists already
+    --drop      drop the schema (of each worker) at the end
     -q, --quiet do not print the progress
 
 
 Schema and data
 ---------------
 
-The schema lindp_bench_SEED_RELATIONS has tables t1 .. tN (N = RELATIONS),
-with the number of rows distributed log-uniformly between --min-rows and
---max-rows, so the table sizes differ by orders of magnitude.  Each table has
+The schema lindp_bench_SEED_RELATIONS (lindp_bench_SEED_RELATIONS_wW of
+worker W > 1, see Workers) has tables t1 .. tN (N = RELATIONS), with the
+number of rows distributed log-uniformly between --min-rows and --max-rows,
+so the table sizes differ by orders of magnitude.  Each table has
 
   - id, usually the primary key (sometimes random and non-unique)
   - foreign keys t<K>_id referencing t<K>.id (a random tree of references
@@ -470,19 +471,29 @@ Workers
 -------
 
 With --workers N, the queries are planned by N workers in parallel, each in a
-thread with its own connection.  Each worker plans QUERIES queries (so a run
-plans N * QUERIES queries), determined by the seed, the number of relations,
-the number of the worker (1 .. N) and the query number.  Worker 1 plans the
-same queries as a run without --workers, and the queries of a worker do not
-depend on N, so a run with more workers extends a run with fewer workers.
-Worker 1 also creates the schema, before the workers start planning.
+thread with its own connection, and on its own schema.  The schema (and the
+data) of each worker are determined by the seed, the number of relations and
+the number of the worker (1 .. N), and each worker plans QUERIES queries (so
+a run plans N * QUERIES queries), determined by the query number too.
+Worker 1 uses the schema lindp_bench_SEED_RELATIONS and plans the same
+queries as a run without --workers, worker W > 1 uses the schema
+lindp_bench_SEED_RELATIONS_wW.  The schema and the queries of a worker do
+not depend on N, so a run with more workers extends a run with fewer
+workers.
+
+The schemas are created one at a time, before the workers start planning, so
+that concurrent transactions do not affect the statistics (see Schema and
+data).  --recreate and --drop apply to the schemas of all the workers.
 
 The rows of the workers are interleaved in the CSV file (the worker column
 identifies the worker), and so are the queries in the --sql script (labeled
 by the worker and the query number, with --dry-run ordered by the worker).
-Each worker writes its own --log, worker 1 into FILE (including the
-statements creating the schema) and worker W > 1 into FILE.W, so --log -
-cannot be used with --workers.  The reproducers of all the workers are
+The --sql script creates the schemas of all the workers, and sets the
+search_path to the schema of the worker before each query.  Each worker
+writes its own --log, worker 1 into FILE and worker W > 1 into FILE.W (each
+including the statements creating the schema of the worker), so --log -
+cannot be used with --workers.  The reproducers create the schema of the
+worker of the failed query, and the reproducers of all the workers are
 numbered in the order of the failures.
 
 A crash of a backend makes the postmaster terminate the backends of the other
@@ -497,4 +508,5 @@ statements and stop (Ctrl-C again exits without waiting for them).
 The workers compete for the CPUs, so the planning times are higher than
 without --workers (especially with more workers than CPUs), and timeouts are
 more likely.  The memory the standard join search needs for large join
-problems is multiplied by the number of workers.
+problems is multiplied by the number of workers, and so are the size of the
+schemas and the time to create them.

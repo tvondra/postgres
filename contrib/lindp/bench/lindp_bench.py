@@ -566,7 +566,7 @@ class QueryGenerator:
     (that's not allowed).
     """
 
-    def __init__(self, schema, seed, nrels, num, full_joins=False,
+    def __init__(self, schema, seed, nrels, num, full_joins=True,
                  complex_clauses=True, density=None, semijoins=True,
                  antijoins=True, correlated=True, composite=True):
         self.schema = schema
@@ -2629,7 +2629,7 @@ class QueryGenerator:
         return sql
 
 
-def generate_query(schema, seed, nrels, num, full_joins=False,
+def generate_query(schema, seed, nrels, num, full_joins=True,
                    complex_clauses=True, density=None, semijoins=True,
                    antijoins=True, correlated=True, composite=True):
     return QueryGenerator(schema, seed, nrels, num, full_joins,
@@ -3256,7 +3256,7 @@ def prepare_schema(session, schema, setup, fingerprint, args):
 def description(args):
     return 'seed %d, %d relations, %d queries%s%s%s%s%s%s%s' \
         % (args.seed, args.relations, args.queries,
-           ', FULL joins' if args.full_joins else '',
+           '' if args.full_joins else ', no FULL joins',
            '' if args.complex_clauses else ', no complex clauses',
            ', %s joins' % args.density if args.density else '',
            '' if args.semijoins else ', no semi joins',
@@ -3567,9 +3567,9 @@ def parse_args(argv):
     g.add_argument('--dry-run', action='store_true',
                    help='only write the SQL script (to the --sql file or '
                    'stdout), without connecting to the database')
-    g.add_argument('--full-joins', action='store_true',
-                   help='generate FULL joins too (each FULL join splits the '
-                   'query into multiple join problems)')
+    g.add_argument('--no-full-joins', dest='full_joins', action='store_false',
+                   help='do not generate FULL joins (each FULL join splits '
+                   'the query into multiple join problems)')
     g.add_argument('--no-complex-clauses', dest='complex_clauses',
                    action='store_false',
                    help='do not generate complex join clauses, referencing '

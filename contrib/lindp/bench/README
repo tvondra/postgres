@@ -19,7 +19,7 @@ For example, to plan 100 queries joining 12 relations each:
     ./lindp_bench.py -h /tmp -p 5432 -d postgres 1 12 100
 
 The schema (and the data) and the queries are determined by the seed and the
-number of relations (and the --min-rows, --max-rows, --full-joins,
+number of relations (and the --min-rows, --max-rows, --no-full-joins,
 --no-complex-clauses, --no-semijoin, --no-antijoin, --no-correlated,
 --no-composite, --sparse and --dense options), and do not depend on the
 Python version.  Query K is the same no matter how many queries are
@@ -49,9 +49,9 @@ Options:
                 directory
     --dry-run   only write the SQL script (into the --sql file, or stdout),
                 without connecting to the database
-    --full-joins
-                generate FULL joins too (each FULL join splits the query into
-                multiple join problems)
+    --no-full-joins
+                do not generate FULL joins (each FULL join splits the query
+                into multiple join problems)
     --no-complex-clauses
                 do not generate complex join clauses, referencing more than
                 two relations (e.g. t1.a + t2.b = t3.c)
@@ -142,7 +142,7 @@ tables), and some replaced by set-returning functions.  The features of each
 query are random:
 
   - the shape of the join tree (left-deep, right-deep, bushy, random)
-  - inner, left, right and cross joins
+  - inner, left, right, FULL and cross joins
   - multiple items in the FROM list, joined by clauses in WHERE (or not
     joined at all, i.e. cartesian products)
   - nested joins, and joins wrapped in subqueries (derived tables), possibly
@@ -245,7 +245,7 @@ sublinks compare a nullable expression (or nullif(expr, constant)), and
 remain SubPlans, with the subquery planned separately (as a separate join
 problem).
 
-Some left and right joins (and FULL joins, with --full-joins) are reduced to
+Some left and right joins (and FULL joins, unless disabled) are reduced to
 anti joins by the planner, because of an IS NULL qual above the join,
 testing a NOT NULL column (or the whole row) of a relation on its nullable
 side (on a random side of a FULL join), e.g. t1 LEFT JOIN t2 ON (...) WHERE
@@ -278,7 +278,7 @@ with the option matching its density.  Note that the standard join search
 needs a lot of time and memory to plan dense queries of many relations (with
 12 relations, it may take tens of seconds and gigabytes of memory).
 
-FULL joins are generated only with --full-joins, because the planner plans
+FULL joins are not generated with --no-full-joins, because the planner plans
 the two sides of each FULL join as separate join problems, and the FULL join
 itself as a join problem of two relations (its two sides), which then is a
 single relation of the join problem above it.  So with FULL joins, a query is

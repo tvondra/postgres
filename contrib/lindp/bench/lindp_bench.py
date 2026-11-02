@@ -2476,6 +2476,28 @@ class QueryGenerator:
                                         self.outer_ref(x, 'v', scope)))
             self.end_clause()
 
+    def expose_distinct(self):
+        """
+        Expose a random column (preferably not a constant) of a random
+        relation of each derived table with DISTINCT (see choose_fence)
+        exposing none, as SELECT DISTINCT needs a target list.  The query
+        references a column of each relation of its FROM clause (see
+        generate), but in the subquery of a sublink nothing may reference
+        the relations of a derived table joined by a cross join or ON true
+        from outside.  The choices are made using separate random number
+        generators, so that the queries are the same otherwise.
+        """
+        for block in [self.top] + self.blocks:
+            for d in block.derived:
+                if d.fence != 'distinct' or d.exposed or \
+                        d.extra_expr is not None:
+                    continue
+                with self.side_rng('expose/%s' % d.alias):
+                    rel = self.rng.choice(self.rels_of(d.child))
+                    cols = [c for c in rel.cols() if c.kind != 'const']
+                    col = self.rng.choice(cols or rel.cols())
+                    self.ref(rel, col.name, self.chain(d))
+
     def lateral_outputs(self, d, rels):
         """
         The relations (of the given ones, visible to the derived table) that
@@ -3228,6 +3250,7 @@ class QueryGenerator:
         for node in self.derived + self.values:
             if node.extra_expr is not None:
                 targets.append(self.ref(node, 'v', []))
+        self.expose_distinct()
 
         sql = 'SELECT %s\nFROM %s' % (
             ', '.join(targets),

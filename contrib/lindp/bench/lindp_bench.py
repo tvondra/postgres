@@ -40,7 +40,7 @@ except ImportError:
 # Version of the generator, included in the fingerprint of the schema.  Bump
 # it whenever the generated schema or data change, so that schemas created by
 # an older version are not reused.
-GENERATOR_VERSION = 1
+GENERATOR_VERSION = 2
 
 # ANALYZE samples 300 rows per unit of the statistics target (30000 rows with
 # the default target), and at most 3M rows (with the maximum target).
@@ -57,7 +57,8 @@ CSV_FIELDS = [
     'from_items', 'shape', 'density', 'left_joins', 'right_joins',
     'full_joins', 'cross_joins',
     'lateral', 'functions', 'semi_joins', 'anti_joins', 'subplans',
-    'outer_anti_joins', 'derived', 'fenced_lateral', 'wrappers', 'self_joins',
+    'outer_anti_joins', 'derived', 'fenced_lateral', 'wrappers', 'distinct',
+    'self_joins', 'key_joins', 'partial_key_joins', 'expr_key_joins',
     'join_clauses', 'join_pairs', 'max_join_pairs', 'filters',
     'standard_error', 'lindp_error',
 ]
@@ -120,7 +121,7 @@ class Column:
 
     def __init__(self, name, kind, lo, hi, nullable, expr=None, ref=None):
         self.name = name
-        self.kind = kind            # 'id', 'fk', 'attr', 'extra' or 'const'
+        self.kind = kind            # id, fk, attr, key, extra or const
         self.lo = lo                # range of the non-NULL values
         self.hi = hi
         self.nullable = nullable    # may contain NULLs
@@ -136,8 +137,10 @@ class Table:
         self.pk = True              # is id the primary key?
         self.pad = 0                # width of the pad column
         self.dataseed = 0           # setseed() argument for the data
-        self.columns = []           # integer columns (all except pad)
+        self.columns = []           # integer columns (except pad and keys)
         self.indexes = []           # tuples of column names
+        self.keys = []              # key columns (see generate_keys)
+        self.uniques = []           # unique keys (lists of key columns)
 
     def fks(self):
         return [c for c in self.columns if c.kind == 'fk']
@@ -183,22 +186,81 @@ def maybe_nulls(rng, expr):
     return expr, False
 
 
+# primes for the permutations of the row numbers (see permutation)
+PRIMES = [7919, 104729, 1299709, 15485863]
+
+
+def permutation(rng, rows, base):
+    """
+    Expression generating a permutation of base .. base + rows - 1 (i is the
+    row number), in the row order, or not correlated with it.
+    """
+    if rng.random() < 0.3:
+        return 'i' if base == 1 else '(i - 1)'
+    p = rng.choice([p for p in PRIMES if rows % p])
+    return '((i::bigint * %d) %% %d%s)::int' % (
+        p, rows, ' + 1' if base == 1 else '')
+
+
+def key_nulls(rng, column):
+    """Make a fraction of the values of the key column NULL."""
+    column.expr = ('CASE WHEN (i %% 100) * %d %% 100 < %d THEN NULL '
+                   'ELSE %s END' % (rng.choice([13, 37, 53, 71, 97]),
+                                    rng.choice([1, 5, 10, 25, 50]),
+                                    column.expr))
+    column.nullable = True
+
+
+def generate_keys(rng, t):
+    """
+    Unique keys of the table (besides the primary key), with unique indexes:
+    a composite one (k1, k2), sometimes with NULLs in one of the columns, and
+    a column u, usually with NULLs (the index allows many NULLs).  The values
+    are computed from the row number, not by random(), so that the other
+    columns have the same values as without the keys.  The keys are not in
+    the columns of the table (see Table.keys), the queries reference them
+    only explicitly (see unique_keys).
+    """
+    if rng.random() < 0.5:
+        # j = m * k2 + k1, j a permutation of 0 .. rows - 1
+        j = permutation(rng, t.rows, 0)
+        hi = max(2, t.rows // 2)
+        m = int(round(math.exp(rng.uniform(math.log(2), math.log(hi)))))
+        m = max(2, min(m, hi))
+        k1 = Column('k1', 'key', 0, min(m, t.rows) - 1, False,
+                    '%s %% %d' % (j, m))
+        k2 = Column('k2', 'key', 0, (t.rows - 1) // m, False,
+                    '%s / %d' % (j, m))
+        if rng.random() < 0.4:
+            key_nulls(rng, rng.choice([k1, k2]))
+        t.keys.extend([k1, k2])
+        t.uniques.append([k1, k2])
+    if rng.random() < 0.5:
+        u = Column('u', 'key', 1, t.rows, False, permutation(rng, t.rows, 1))
+        if rng.random() < 0.7:
+            key_nulls(rng, u)
+        t.keys.append(u)
+        t.uniques.append([u])
+
+
 def generate_schema(seed, nrels, min_rows, max_rows, worker=1):
     """
     Generate the tables t1 .. tN, with an id column (usually the primary key),
     foreign keys referencing other tables (t<K>_id), attribute columns a<K>
-    with a random number of distinct values, and a pad column.  The table
-    sizes are distributed log-uniformly between min_rows and max_rows.  With
-    --workers, each worker has its own schema (worker 1 the same as without
-    --workers).
+    with a random number of distinct values, unique keys (see generate_keys)
+    and a pad column.  The table sizes are distributed log-uniformly between
+    min_rows and max_rows.  With --workers, each worker has its own schema
+    (worker 1 the same as without --workers).  The keys are generated using
+    a separate random number generator, so that the rest of the schema is
+    the same as without them.
     """
     if worker == 1:
-        rng = Random('lindp-bench/%d/%d/schema' % (seed, nrels))
+        key = 'lindp-bench/%d/%d/schema' % (seed, nrels)
         name = 'lindp_bench_%d_%d' % (seed, nrels)
     else:
-        rng = Random('lindp-bench/%d/%d/worker/%d/schema'
-                     % (seed, nrels, worker))
+        key = 'lindp-bench/%d/%d/worker/%d/schema' % (seed, nrels, worker)
         name = 'lindp_bench_%d_%d_w%d' % (seed, nrels, worker)
+    rng = Random(key)
     tables = []
     lo, hi = math.log(min_rows), math.log(max_rows)
 
@@ -254,6 +316,10 @@ def generate_schema(seed, nrels, min_rows, max_rows, worker=1):
             if (a.name, b.name) not in t.indexes:
                 t.indexes.append((a.name, b.name))
 
+    krng = Random('%s/keys' % key)
+    for t in tables:
+        generate_keys(krng, t)
+
     return Schema(name, tables)
 
 
@@ -275,7 +341,7 @@ def schema_sql(schema):
 
     for t in schema.tables:
         cols = ['%s integer%s' % (c.name, '' if c.nullable else ' NOT NULL')
-                for c in t.columns]
+                for c in t.columns + t.keys]
         cols.append('pad text NOT NULL')
         stmts.append('CREATE TABLE %s (%s) WITH (autovacuum_enabled = off)'
                      % (t.name, ', '.join(cols)))
@@ -288,13 +354,16 @@ def schema_sql(schema):
         stmts.append('SELECT setseed(%.9f)' % (t.dataseed / 2.0 ** 30))
         stmts.append('INSERT INTO %s (%s, pad)\nSELECT %s, repeat(\'x\', %d)\n'
                      'FROM generate_series(1, %d) AS s(i)'
-                     % (t.name, ', '.join(c.name for c in t.columns),
-                        ',\n       '.join(c.expr for c in t.columns),
+                     % (t.name, ', '.join(c.name for c in t.columns + t.keys),
+                        ',\n       '.join(c.expr for c in t.columns + t.keys),
                         t.pad, t.rows))
 
     for t in schema.tables:
         if t.pk:
             stmts.append('ALTER TABLE %s ADD PRIMARY KEY (id)' % t.name)
+        for key in t.uniques:
+            stmts.append('CREATE UNIQUE INDEX ON %s (%s)'
+                         % (t.name, ', '.join(c.name for c in key)))
         for idx in t.indexes:
             stmts.append('CREATE INDEX ON %s (%s)' % (t.name, ', '.join(idx)))
 
@@ -331,6 +400,7 @@ class SetFunction:
     """
 
     pk = False
+    keys = []
 
     def __init__(self, column):
         self.columns = [column]
@@ -338,6 +408,27 @@ class SetFunction:
     @staticmethod
     def fks():
         return []
+
+
+class DistinctTable:
+    """
+    SELECT DISTINCT of some columns of a table (possibly key columns), in
+    place of the table (see choose_distinct): only those columns, and no
+    primary key.
+    """
+
+    pk = False
+    keys = []
+
+    def __init__(self, table, columns):
+        self.base = table
+        self.num = table.num
+        self.name = table.name
+        self.rows = table.rows
+        self.columns = columns
+
+    def fks(self):
+        return [c for c in self.columns if c.kind == 'fk']
 
 
 class Rel:
@@ -349,6 +440,9 @@ class Rel:
         self.pos = 0
         self.kind = 'plain'         # plain, wrapper, lateral, function or semi
         self.flavor = None          # kind of the lateral subquery / function
+        self.distinct = None        # distinct or on (see choose_distinct)
+        self.distinct_on = []       # the DISTINCT ON columns
+        self.order_by = None        # ORDER BY of DISTINCT ON
         self.leaf = None            # Leaf of the join tree
         self.block = None           # SemiBlock (of a relation in a sublink)
         self.quals = []             # quals of the wrapper / lateral subquery
@@ -526,7 +620,14 @@ class QueryGenerator:
     three or four relations (a.x + c.z = b.y, a.x + c.z = b.y + d.w), some
     clauses of two relations have an expression of both on one side (a.x +
     b.z = b.y), and the clauses of outer joins may reference the nullable
-    sides of lower outer joins on their non-nullable side.
+    sides of lower outer joins on their non-nullable side.  Some tables are
+    replaced by SELECT DISTINCT or DISTINCT ON subqueries, which the planner
+    does not pull up (see choose_distinct), and some joins (and sublinks)
+    get clauses matching a unique key of a relation, the primary key or a
+    unique index of a table (see generate_keys), or the DISTINCT columns
+    of a subquery: all the columns of the key (the planner proves the join
+    unique), some of them, or all of them with one through an expression
+    the planner can't prove that with (see key_join).
 
     The subquery of a sublink joins one or more relations, by a random join
     tree of inner, left, right and cross joins (with join clauses as above),
@@ -655,6 +756,7 @@ class QueryGenerator:
         self.nvalues = 0            # FROM-less subqueries (likewise)
         self.nclauses = 0
         self.nfilters = 0
+        self.key_joins = collections.Counter()  # by coverage (key_cover)
         self.pairs = set()          # pairs of relations (pos) joined
         self.clause_rels = None     # relations referenced by the clause
         # Is there an equality with a constant already?  Two of them might
@@ -729,6 +831,12 @@ class QueryGenerator:
         # drawn using a separate random number generator
         p['rich'] = Random('%s/rich' % self.rng_key).choice(
             [0.0, 0.3, 0.6, 1.0])
+        # probabilities of a table replaced by a DISTINCT or DISTINCT ON
+        # subquery (see choose_distinct), and of a join matching a unique key
+        # (see key_clauses), drawn using a separate random number generator
+        unique = Random('%s/unique' % self.rng_key)
+        p['distinct'] = unique.choice([0.0, 0.1, 0.2, 0.4])
+        p['unique'] = unique.choice([0.0, 0.2, 0.4, 0.7])
         # probability of an extra join clause for each pair of relations
         # (drawn only for dense queries, so that sparse ones are the same)
         p['dense'] = 0.0
@@ -1210,6 +1318,191 @@ class QueryGenerator:
             return '%s %% %d = %d' % (x, m, rng.randint(0, m - 1))
         return '%s <> %d' % (x, val())
 
+    # -- unique keys --------------------------------------------------------
+
+    @staticmethod
+    def unique_keys(rel):
+        """
+        The unique keys of the relation (lists of columns) the planner can
+        prove a join to it unique with, when the join clauses match all
+        columns of a key by equalities with expressions of the other side:
+        the primary key and the unique keys (see generate_keys) of a table,
+        referenced directly or through a pulled-up subquery, all columns of
+        a SELECT DISTINCT subquery, and the ON columns of a SELECT DISTINCT
+        ON one (not the keys of its table, see choose_distinct).
+        """
+        t = rel.table
+        if rel.distinct == 'distinct':
+            return [t.columns]
+        if rel.distinct == 'on':
+            return [rel.distinct_on]
+        if rel.kind in ('plain', 'semi', 'wrapper') or \
+                (rel.kind == 'lateral' and rel.flavor == 'plain'):
+            return ([[t.columns[0]]] if t.pk else []) + t.uniques
+        return []
+
+    @staticmethod
+    def under_full(rel, root):
+        """
+        Is the relation under a FULL join within the subtree (or anywhere,
+        if root is None)?
+        """
+        node = rel.leaf
+        while node is not root and node.parent is not None:
+            node = node.parent
+            if isinstance(node, Join) and node.kind == 'full':
+                return True
+        return False
+
+    def key_rels(self, rels, root, strict):
+        """
+        Relations (of the subtree) to match a unique key of: those with
+        unique keys, not under a FULL join, or within a derived table with
+        a fence, within the subtree (the planner never joins such relation
+        alone to the other side of the join then), and preferably not on
+        the nullable side of an outer join for a strict clause.
+        """
+        if strict:
+            rels = self.prefer_nonnullable(rels, root)
+        return [r for r in rels if self.unique_keys(r) and
+                not self.under_full(r, root) and
+                not self.fenced(r.leaf, root)]
+
+    def key_cover(self, key, max_cols=None, expr=True):
+        """
+        How the join clauses match the unique key: 'complete' (all its
+        columns, the planner proves the join unique), 'partial' (some of
+        them, at most max_cols, it does not), or 'expr' (all of them, but
+        one through an expression it can't prove that with, preferably a
+        nullable column, see key_clause), only with expr.  Returns that,
+        the columns to match (in random order), and the column to match
+        through the expression (None if there's none).
+        """
+        rng = self.rng
+        n = len(key)
+        t = rng.random()
+        cover = 'complete' if t < 0.5 else 'partial' if t < 0.75 else 'expr'
+        if cover == 'expr' and not expr:
+            cover = 'partial'
+        if cover == 'partial' and n == 1:
+            cover = 'expr' if expr else 'complete'
+        if max_cols is not None and n > max_cols:
+            cover = 'partial'
+        if cover == 'partial':
+            return cover, rng.sample(key, rng.randint(
+                1, min(n - 1, max_cols or n))), None
+        cols = rng.sample(key, n)
+        if cover == 'complete':
+            return cover, cols, None
+        nullable = [c for c in key if c.nullable]
+        if nullable and rng.random() < 0.7:
+            return cover, cols, rng.choice(nullable)
+        return cover, cols, rng.choice(key)
+
+    def key_partner(self, outer, rel, col):
+        """
+        The column of the outer relation to match with the key column (of
+        relation rel): usually a foreign key referencing the table (for its
+        id), referencing the same table or its id (for a foreign key, see
+        matching), otherwise a column with overlapping values (not a
+        constant, see make_join_clause).
+        """
+        rng = self.rng
+        names = self.matching(outer, rel, col)
+        if names and rng.random() < 0.8:
+            return rng.choice(names)
+        cols = [c for c in outer.cols() if c.kind != 'const']
+        overlap = [c for c in cols if c.lo <= col.hi and col.lo <= c.hi]
+        return rng.choice(overlap or cols).name
+
+    def key_clause(self, y, x, col, defeat, equi):
+        """
+        A join clause matching the key column (referenced as y) with the
+        expression x of the other side: an equality (where x may be an
+        expression, or a cast to bigint, the planner proves the join unique
+        with that too), or with defeat a clause the planner can't prove the
+        join unique with.  For a nullable column, that's y IS NOT DISTINCT
+        FROM x, or coalesce(y, k) = x, both matching many rows (the planner
+        would simplify them to y = x for a NOT NULL column), otherwise y + 0
+        = x or y::bigint = x (still unique).  With equi, the clause is a
+        merge- and hash-joinable equality.
+        """
+        rng = self.rng
+        if defeat and col.nullable:
+            if not equi and rng.random() < 0.5:
+                return '%s IS NOT DISTINCT FROM %s' % (y, x)
+            y = 'coalesce(%s, %d)' % (y, rng.randint(col.lo, col.hi))
+        elif defeat:
+            y = rng.choice(['%s + 0', '%s::bigint']) % y
+        else:
+            t = rng.random()
+            if t < 0.15:
+                x = '%s + %d' % (x, rng.randint(1, 10))
+            elif t < 0.25:
+                x = '%s::bigint' % x
+        if rng.random() < 0.5:
+            return '%s = %s' % (x, y)
+        return '%s = %s' % (y, x)
+
+    def key_clauses(self, rel, outs, ref, equi=False):
+        """
+        Join clauses matching a random unique key of the relation (see
+        unique_keys) with columns of random relations outs (see key_partner),
+        completely or not (see key_cover).  ref(rel, column) produces the
+        references, with equi the clauses are merge- and hash-joinable.
+        """
+        rng = self.rng
+        cover, cols, defeat = self.key_cover(rng.choice(self.unique_keys(rel)))
+        self.key_joins[cover] += 1
+        clauses = []
+        for col in cols:
+            a = rng.choice(outs)
+            self.nclauses += 1
+            self.begin_clause(a, rel)
+            x = ref(a, self.key_partner(a, rel, col))
+            clauses.append(self.key_clause(ref(rel, col.name), x, col,
+                                           col is defeat, equi))
+            self.end_clause()
+        return clauses
+
+    def key_side(self, side, other, ref, equi=False):
+        """
+        Join clauses matching a unique key of a relation on one side of a
+        join (see key_rels) with relations on the other side (see
+        key_clauses).  The sides are (relations, subtree root, strict), the
+        clauses are strict for the relations of a side if strict (preferably
+        not on the nullable side of an outer join within it, and with the
+        columns of relations under FULL joins merged, see merged_refs).
+        None if there's no such relation.
+        """
+        rels, root, strict = side
+        orels, oroot, ostrict = other
+        cands = self.key_rels(rels, root, strict)
+        outs = self.prefer_nonnullable(orels, oroot) if ostrict else orels
+        if not cands or not outs:
+            return None
+        ref = self.merged_refs(ref, [(r, oroot) for r in outs]
+                               if ostrict else [])
+        return self.key_clauses(self.rng.choice(cands), outs, ref, equi)
+
+    def key_join(self, sides, ref, equi=False):
+        """
+        Join clauses connecting the two sides of a join (or FROM items),
+        matching a unique key of a relation on either side (usually the
+        right one) with relations on the other side (see key_side), with
+        probability p['unique'].  None if there's no such relation (or no
+        clauses).
+        """
+        rng = self.rng
+        if rng.random() >= self.p['unique']:
+            return None
+        order = [0, 1] if rng.random() < 0.3 else [1, 0]
+        for i in order:
+            clauses = self.key_side(sides[i], sides[1 - i], ref, equi)
+            if clauses:
+                return clauses
+        return None
+
     # -- generation ---------------------------------------------------------
 
     def choose_rels(self):
@@ -1484,6 +1777,58 @@ class QueryGenerator:
             rel.extra = Column('v', 'extra', c.lo + oc.lo, c.hi + oc.hi,
                                c.nullable or oc.nullable)
 
+    def choose_distinct(self, block):
+        """
+        Replace some tables (of the query block) by subqueries the planner
+        does not pull up, unique for some of their columns: SELECT DISTINCT
+        of one to three columns, the first one an id, a foreign key or a key
+        column (see generate_keys), or SELECT DISTINCT ON (one or two
+        columns, the first one such a column) of all columns, ORDER BY the
+        ON columns (and sometimes a tie-breaker).  The planner proves a join
+        to the subquery unique, if the join clauses match all the DISTINCT
+        (or ON) columns (see unique_keys).  The tables referenced by LATERAL
+        functions and subqueries (see lateral_extra) get DISTINCT ON, which
+        keeps the columns referenced.  The choices are made using separate
+        random number generators, so that the queries are the same
+        otherwise.
+        """
+        if not self.p['distinct']:
+            return
+        lateral = set()
+        for r in self.from_rels + self.semi_rels:
+            lateral |= r.lateral_rels
+        for rel in block.rels:
+            if rel.kind not in ('plain', 'semi'):
+                continue
+            with self.side_rng('distinct/%d' % rel.pos):
+                rng = self.rng
+                if rng.random() >= self.p['distinct']:
+                    continue
+                t = rel.table
+                cols = t.columns + t.keys
+                first = rng.choice([c for c in cols
+                                    if c.kind in ('id', 'fk', 'key')])
+                rest = [c for c in cols if c is not first]
+                if rel in lateral or rng.random() < 0.4:
+                    rel.distinct = 'on'
+                    rel.distinct_on = [first]
+                    if rest and rng.random() < 0.3:
+                        rel.distinct_on.append(rng.choice(rest))
+                    order = ['%s.%s' % (rel.alias, c.name)
+                             for c in rel.distinct_on]
+                    ties = [c for c in t.columns if c not in rel.distinct_on]
+                    if ties and rng.random() < 0.7:
+                        order.append('%s.%s%s' % (rel.alias,
+                                                  rng.choice(ties).name,
+                                                  rng.choice(['', ' DESC'])))
+                    rel.order_by = ', '.join(order)
+                else:
+                    rel.distinct = 'distinct'
+                    x = rng.random()
+                    n = 0 if x < 0.25 else 1 if x < 0.8 else 2
+                    rel.table = DistinctTable(
+                        t, [first] + rng.sample(rest, min(n, len(rest))))
+
     def choose_lateral_derived(self, block):
         """
         Make some derived tables (of the query block) LATERAL.  They reference
@@ -1576,16 +1921,18 @@ class QueryGenerator:
         anti_hosts), up to the WHERE clause of the query block (of the query,
         or of the subquery of the sublink).
         The relation is a table (referenced directly, or through derived
-        tables), or a subquery wrapping one, not on the nullable side of
-        another outer join within that side.  Strict clauses referencing that
-        side from above the join would reduce it to an inner join instead
-        (see hidden), and so would those referencing the extra columns of
-        LATERAL subqueries referencing it.  Other references to it from
-        outside, e.g. in LATERAL functions, would be null in all rows,
-        making the query return no rows, so the joins with such subqueries
-        and functions outside are skipped (and the join clauses above the
-        join and the correlations of LATERAL subqueries avoid that side, see
-        unhidden).  The quals are added at the end (see add_anti_quals).
+        tables), or a subquery wrapping one (but not a DISTINCT one, see
+        choose_distinct, the planner proves only columns of tables not
+        null), not on the nullable side of another outer join within that
+        side.  Strict clauses referencing that side from above the join
+        would reduce it to an inner join instead (see hidden), and so would
+        those referencing the extra columns of LATERAL subqueries
+        referencing it.  Other references to it from outside, e.g. in
+        LATERAL functions, would be null in all rows, making the query
+        return no rows, so the joins with such subqueries and functions
+        outside are skipped (and the join clauses above the join and the
+        correlations of LATERAL subqueries avoid that side, see unhidden).
+        The quals are added at the end (see add_anti_quals).
         """
         rng = self.rng
         for join in block.joins:
@@ -1600,6 +1947,7 @@ class QueryGenerator:
             inside = self.rels_of(node)
             cands = [r for r in inside
                      if r.kind in ('plain', 'wrapper', 'semi') and
+                     not r.distinct and
                      not self.nulled(r.leaf, node) and
                      not self.fenced(r.leaf, node)]
             hosts = self.anti_hosts(join, block.quals)
@@ -1795,19 +2143,34 @@ class QueryGenerator:
                 block.quals.append('%s = %s' % (x, y))
                 self.end_clause()
 
-    def connect_joins(self, joins):
+    def connect_joins(self, joins, key):
         """
         Clauses connecting the two sides of each (non-cross) join, merge- and
         hash-joinable equalities for FULL joins.  Joins of LATERAL items with
-        on_true get none (they're joined by the lateral references).
+        on_true get none (they're joined by the lateral references).  Some
+        joins get clauses matching a unique key instead (see key_join),
+        chosen using separate random number generators (named by key), so
+        that the other joins are the same.
         """
         rng = self.rng
-        for join in joins:
+        for i, join in enumerate(joins):
             if join.kind == 'cross' or join.on_true:
                 continue
             nclauses = 1
             while rng.random() < self.p['multi'] and nclauses < 4:
                 nclauses += 1
+            with self.side_rng('%s/%d' % (key, i)):
+                strict_left = join.kind in ('inner', 'right')
+                strict_right = join.kind in ('inner', 'left')
+                clauses = self.key_join(
+                    [(self.unhidden(self.rels_of(join.left), join.left),
+                      join.left, strict_left),
+                     (self.unhidden(self.rels_of(join.right), join.right),
+                      join.right, strict_right)],
+                    self.refs(self.chain(join)), join.kind == 'full')
+            if clauses:
+                join.quals.extend(clauses)
+                continue
             for _ in range(nclauses):
                 clause = self.connecting_clause(join,
                                                 equi=(join.kind == 'full'))
@@ -1856,7 +2219,10 @@ class QueryGenerator:
         return self.join_clause(a, b, ref, third, fourth, equi)
 
     def connect_items(self):
-        """Join clauses (in WHERE) connecting the FROM items."""
+        """
+        Join clauses (in WHERE) connecting the FROM items, sometimes matching
+        a unique key (see key_join, as in connect_joins).
+        """
         rng = self.rng
         for i in range(1, len(self.items)):
             if rng.random() < self.p['cross']:
@@ -1864,8 +2230,14 @@ class QueryGenerator:
             left = []
             for item in self.items[:i]:
                 left.extend(self.rels_of(item))
-            a = rng.choice(self.prefer_nonnullable(left, None))
             right = self.rels_of(self.items[i])
+            with self.side_rng('unique/items/%d' % i):
+                clauses = self.key_join([(left, None, True),
+                                         (right, None, True)], self.refs([]))
+            if clauses:
+                self.where.extend(clauses)
+                continue
+            a = rng.choice(self.prefer_nonnullable(left, None))
             b = rng.choice(self.prefer_nonnullable(right, None))
             third = self.third_rel(left, (a,), True)
             fourth = self.third_rel(right, (b,), True)
@@ -2236,8 +2608,10 @@ class QueryGenerator:
         subqueries (with join clauses as for the FROM clause, and outer joins
         reduced to anti joins, see choose_anti_targets), where to put them
         (see place_block), and once they're all in place, the correlation in
-        the WHERE clauses of the subqueries (see correlate), and the
-        comparison of the IN and NOT IN sublinks (see in_sublink).  Strict
+        the WHERE clauses of the subqueries (see correlate, or exists_key),
+        and the comparison of the IN and NOT IN sublinks (see in_sublink).
+        Their tables may be DISTINCT subqueries (see choose_distinct), and
+        their joins may match unique keys (see connect_joins).  Strict
         references to the nullable side of an outer join within the subquery
         (or below the place the sublink is pulled up to) would reduce it, so
         the sublinks reference such relations only occasionally (non-strictly
@@ -2266,12 +2640,13 @@ class QueryGenerator:
                 self.wrap_derived(block, 'fence/block/%d' % i)
                 self.choose_lateral_derived(block)
                 self.choose_leaf_kinds(block)
+            self.choose_distinct(block)
             with self.side_rng('anti/block/%d' % i):
                 self.choose_anti_targets(block)
             if block.rich:
                 self.add_values(block)
                 self.choose_derived_extra(block)
-            self.connect_joins(block.joins)
+            self.connect_joins(block.joins, 'unique/block/%d' % i)
             self.add_extra_clauses(block.rels)
             if block.rich:
                 self.add_lateral_clauses(block)
@@ -2304,9 +2679,30 @@ class QueryGenerator:
                 self.in_sublink(block, i, avail, inner, ref, scope, root,
                                 sublinks)
             else:
-                self.correlate(block, avail, inner, ref, root)
+                with self.side_rng('unique/exists/%d' % i):
+                    clauses = self.exists_key(block, avail, ref, root)
+                if clauses:
+                    block.quals.extend(clauses)
+                else:
+                    self.correlate(block, avail, inner, ref, root)
             self.keep_nullable(block)
             block.quals.extend(sublinks)
+
+    def exists_key(self, block, avail, ref, root):
+        """
+        Correlation of the EXISTS (NOT EXISTS) sublink matching a unique key
+        of a relation of its subquery (not on the nullable side of an outer
+        join within it) with the relations outside (see key_side), instead
+        of the one by correlate, with probability p['unique'].  The planner
+        turns the semi join with a single relation proved unique into an
+        inner join.  None if there's no such relation.
+        """
+        if self.rng.random() >= self.p['unique']:
+            return None
+        rels = [r for r in self.unhidden(block.rels, block.tree)
+                if not self.nullable_within(r, block.tree)]
+        return self.key_side((rels, block.tree, False), (avail, root, True),
+                             ref)
 
     def correlate(self, block, avail, inner, ref, root):
         """
@@ -2349,16 +2745,18 @@ class QueryGenerator:
         subquery is then unique, and the planner may turn the semi join into
         an inner join), or all have many duplicates (few distinct values),
         and the columns of relations under FULL joins are merged (see
-        merged_refs).  The subqueries of some IN sublinks are correlated (see
+        merged_refs).  Some IN sublinks (by =) instead compare expressions
+        to the columns of a unique key of a relation of the subquery (see
+        in_key).  The subqueries of some IN sublinks are correlated (see
         correlate), but not those with sublinks in WHERE (sublinks), because
         pull_up_sublinks would put the correlation below a semi or anti join,
         and the planner would not pull up the subquery then (the sublinks in
         the ON clauses and in the WHERE clauses of derived tables are fine,
         see place_block).  Without composite, the IN sublinks compare a
         single expression, without correlated, they're not correlated.  The
-        other expressions, the correlation and the nulls of NOT IN (see
-        not_in_nulls) are generated using separate random number generators,
-        so that the queries are the same otherwise.
+        other expressions, the unique keys, the correlation and the nulls of
+        NOT IN (see not_in_nulls) are generated using separate random number
+        generators, so that the queries are the same otherwise.
         """
         rng = self.rng
         x = rng.random()
@@ -2368,8 +2766,13 @@ class QueryGenerator:
         flavor = rng.choice([None, None, 'unique', 'dup'])
         correlate = rng.random() < 0.4
         used = []
-        self.in_column(block, avail, inner, ref, root, flavor, used)
-        if self.composite_in and ncols > 1:
+        keyed = False
+        if block.in_op == '=':
+            with self.side_rng('unique/in/%d' % index):
+                keyed = self.in_key(block, avail, ref, root, used)
+        if not keyed:
+            self.in_column(block, avail, inner, ref, root, flavor, used)
+        if self.composite_in and ncols > 1 and not keyed:
             with self.side_rng('in/%d/composite' % index):
                 for _ in range(ncols - 1):
                     self.in_column(block, avail, inner, ref, root, flavor,
@@ -2434,7 +2837,7 @@ class QueryGenerator:
     @staticmethod
     def column(rel, name):
         """The column of the table of the relation (None if no such)."""
-        for c in rel.table.columns:
+        for c in rel.table.columns + rel.table.keys:
             if c.name == name:
                 return c
         return None
@@ -2446,9 +2849,10 @@ class QueryGenerator:
         scope, below the subtree root), or returned by its subquery (with no
         scope and root)?  Only a NOT NULL column of a table, referenced
         directly (pull_up_sublinks runs before the subqueries are pulled
-        up), and not on the nullable side of an outer join.
+        up), and not on the nullable side of an outer join (not a column of
+        a DISTINCT subquery, see choose_distinct).
         """
-        if rel.kind not in ('plain', 'semi') or \
+        if rel.kind not in ('plain', 'semi') or rel.distinct or \
                 len(self.chain(rel.leaf)) != len(scope):
             return False
         c = self.column(rel, col)
@@ -2501,7 +2905,8 @@ class QueryGenerator:
         rng = self.rng
         first = not block.in_targets
         if first and flavor == 'unique':
-            a = rng.choice([r for r in inner if r.table.pk] or inner)
+            a = rng.choice([r for r in inner
+                            if r.table.pk and not r.distinct] or inner)
         else:
             a = rng.choice(inner)
         outer = rng.choice([r for r in avail if r not in used] or avail)
@@ -2511,7 +2916,7 @@ class QueryGenerator:
         self.begin_clause(a, outer)
         taken = [c for r, c in block.in_targets if r is a]
         col = None
-        if first and flavor == 'unique' and a.table.pk:
+        if first and flavor == 'unique' and a.table.pk and not a.distinct:
             col = a.table.columns[0]
         elif flavor == 'dup':
             cols = self.dup_cols(a)
@@ -2543,6 +2948,52 @@ class QueryGenerator:
             self.merged_refs(self.refs([]), [(a, block.tree)])(a, y))
         self.end_clause()
 
+    def in_key(self, block, avail, ref, root, used):
+        """
+        The expressions compared by the IN (NOT IN) sublink matching a unique
+        key of a relation of the subquery (not on the nullable side of an
+        outer join within it, see key_rels), with probability p['unique']:
+        the subquery returns the columns of the key, all of them, some of
+        them, or one of them in an expression, coalesce(c.x, k) or c.x + 0
+        (see key_cover), compared to columns of relations outside (see
+        key_partner).  Not in an expression for NOT IN (see provable, which
+        considers only plain columns, and the planner can't prove c.x + 0
+        not null), and only one column without composite.  With a single
+        relation proved unique, the planner turns the semi join into an
+        inner join.  Returns whether there was such relation.
+        """
+        rng = self.rng
+        if rng.random() >= self.p['unique']:
+            return False
+        cands = self.key_rels([r for r in block.rels
+                               if not self.nullable_within(r, block.tree)],
+                              block.tree, False)
+        if not cands:
+            return False
+        a = rng.choice(cands)
+        cover, cols, defeat = self.key_cover(
+            rng.choice(self.unique_keys(a)),
+            None if self.composite_in else 1, block.kind == 'in')
+        self.key_joins[cover] += 1
+        for col in cols:
+            outer = rng.choice([r for r in avail if r not in used] or avail)
+            used.append(outer)
+            oref = self.merged_refs(ref, [(outer, root)])
+            self.nclauses += 1
+            self.begin_clause(a, outer)
+            x = self.key_partner(outer, a, col)
+            y = self.ref(a, col.name, [])
+            if col is defeat and col.nullable:
+                y = 'coalesce(%s, %d)' % (y, rng.randint(col.lo, col.hi))
+            elif col is defeat:
+                y = rng.choice(['%s + 0', '%s::bigint']) % y
+            block.in_exprs.append(oref(outer, x))
+            block.in_outer.append((outer, x))
+            block.in_targets.append((a, col.name))
+            block.in_cols.append(y)
+            self.end_clause()
+        return True
+
     @staticmethod
     def dup_cols(rel):
         """
@@ -2570,10 +3021,12 @@ class QueryGenerator:
         """
         Columns of the outer relation matching the column of relation a, the
         foreign keys referencing the same table (or the table of a, for its
-        id), and the id of the table referenced by col.
+        id, the table of a DISTINCT subquery too), and the id of the table
+        referenced by col.
         """
         if col.kind == 'id':
-            return [c.name for c in outer.table.fks() if c.ref is a.table]
+            table = getattr(a.table, 'base', a.table)
+            return [c.name for c in outer.table.fks() if c.ref is table]
         if col.kind != 'fk':
             return []
         names = [c.name for c in outer.table.fks() if c.ref is col.ref]
@@ -2753,11 +3206,12 @@ class QueryGenerator:
         self.wrap_derived(self.top, 'fence')
         self.choose_lateral_derived(self.top)
         self.choose_leaf_kinds(self.top)
+        self.choose_distinct(self.top)
         with self.side_rng('anti/from'):
             self.choose_anti_targets(self.top)
         self.add_values(self.top)
         self.choose_derived_extra(self.top)
-        self.connect_joins(self.joins)
+        self.connect_joins(self.joins, 'unique/from')
         self.connect_items()
         self.add_extra_clauses(self.from_rels)
         self.add_lateral_clauses(self.top)
@@ -2814,7 +3268,11 @@ class QueryGenerator:
             'derived': len(derived),
             'fenced_lateral': sum(1 for d in derived if d.fence),
             'wrappers': sum(1 for r in rels if r.kind == 'wrapper'),
+            'distinct': sum(1 for r in rels if r.distinct),
             'self_joins': len(tables) - len(set(tables)),
+            'key_joins': self.key_joins['complete'],
+            'partial_key_joins': self.key_joins['partial'],
+            'expr_key_joins': self.key_joins['expr'],
             'join_clauses': self.nclauses,
             'join_pairs': len(self.pairs),
             'max_join_pairs': len(rels) * (len(rels) - 1) // 2,
@@ -2891,6 +3349,14 @@ class QueryGenerator:
         a = rel.alias
         if rel.kind == 'function':
             return '%s AS %s(v)' % (rel.func, a)
+        if rel.distinct == 'distinct':
+            return '(SELECT DISTINCT %s FROM %s AS %s) AS %s' % (
+                ', '.join('%s.%s' % (a, c.name) for c in t.columns), t.name,
+                a, a)
+        if rel.distinct == 'on':
+            on = ', '.join('%s.%s' % (a, c.name) for c in rel.distinct_on)
+            return '(SELECT DISTINCT ON (%s) %s.* FROM %s AS %s ' \
+                'ORDER BY %s) AS %s' % (on, a, t.name, a, rel.order_by, a)
         where = ''
         if rel.quals:
             where = ' WHERE %s' % ' AND '.join(rel.quals)
@@ -3436,7 +3902,7 @@ def warmup_sql(schema):
     """Load the catalog caches for all the tables (relations, statistics)."""
     stmts = ['SET lindp.enabled = off']
     for t in schema.tables:
-        cols = [c.name for c in t.columns]
+        cols = [c.name for c in t.columns + t.keys]
         stmts.append('EXPLAIN SELECT 1 FROM %s AS a JOIN %s AS b '
                      'ON %s WHERE %s'
                      % (t.name, t.name,

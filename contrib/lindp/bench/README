@@ -119,6 +119,10 @@ so the table sizes differ by orders of magnitude.  Each table has
   - attributes a1 .. a4 (one to four of them), with a random number of
     distinct values, uniform, skewed, or correlated with the row order, and
     sometimes NULLs
+  - unique keys (in some tables): k1 and k2 with a composite unique index,
+    and u with a unique index, computed from permutations of the row
+    numbers (in the row order, or not), sometimes with NULLs (in k1 or k2,
+    and usually in u), which a unique index allows in any number of rows
   - pad, a text column of random width (not referenced by the queries)
 
 Some of the foreign key and attribute columns are indexed, and some tables
@@ -174,6 +178,23 @@ query are random:
   - generate_series() functions in FROM, LATERAL or with constant arguments
   - simple subqueries with an extra (computed or constant) column, pulled up
     by the planner (with PlaceHolderVars under outer joins)
+  - SELECT DISTINCT subqueries of one to three columns of a table (an id,
+    foreign key or unique key column, and random others), and SELECT
+    DISTINCT ON (one or two columns) subqueries of all its columns, ORDER BY
+    the ON columns (and sometimes another one), not pulled up by the planner
+    (in the FROM clause and in the subqueries of sublinks)
+  - join clauses matching a unique key of a relation (the primary key or a
+    unique key of a table, the columns of a SELECT DISTINCT subquery or the
+    ON columns of a DISTINCT ON one), connecting the sides of joins or the
+    FROM items, correlating EXISTS and NOT EXISTS sublinks, or compared by
+    IN and NOT IN sublinks (see below); the clauses match all the columns of
+    the key (the planner proves the join unique, and turns a semi join to a
+    single relation into an inner join), only some of them, or all of them
+    with one through an expression the planner can't prove that with: for a
+    nullable column coalesce(c.u, constant) = a.x, or c.u IS NOT DISTINCT
+    FROM a.x (matching many rows), otherwise c.u + 0 = a.x or c.u::bigint =
+    a.x (still unique), while expressions on the other side (a.x + constant
+    = c.u, a.x::bigint = c.u) do not prevent the proof
   - extra columns of subqueries on the nullable side of outer joins, which
     become PlaceHolderVars: FROM-less LATERAL subqueries, LATERAL (SELECT
     expr AS v), joined to a subtree by CROSS JOIN or by JOIN ON a.x = s.v
@@ -225,7 +246,8 @@ sublinks nested in them may also be in the WHERE clauses of their derived
 tables (except for the LATERAL ones pulled up by the planner).  EXISTS and
 NOT EXISTS sublinks are correlated by join clauses in the WHERE clauses of
 their subqueries (referencing the relations under FULL joins through merged
-columns, see below).  A nested sublink references only the relations of the
+columns, see below), some of them matching a unique key of a relation of the
+subquery (see above).  A nested sublink references only the relations of the
 subquery (or of the derived table) it's nested in (the planner would not
 pull up a sublink referencing relations of both, and so it would be planned
 as a separate join problem).  The WHERE clause of a subquery also references
@@ -249,9 +271,12 @@ some of them before the semi join has its whole left side (e.g. t3 to t1,
 and the result to t2).  The returned columns are random (preferably foreign
 key joins), or one of them is the primary key (a subquery of one relation is
 then unique, and the planner turns the semi join into an inner join), or all
-of them have many duplicates (few distinct values).  Some IN sublinks use
-another operator than equality, e.g. t1.a < ANY (SELECT t3.c FROM t3), with
-which the planner can't unique-ify the subquery.  Some IN sublinks are also
+of them have many duplicates (few distinct values).  Some IN sublinks by
+equality return the columns of a unique key of a relation of the subquery
+instead (all of them, some of them, or, except for NOT IN, all of them
+with one in an expression, see above).  Some IN sublinks use another
+operator than equality, e.g. t1.a < ANY (SELECT t3.c FROM t3), with which
+the planner can't unique-ify the subquery.  Some IN sublinks are also
 correlated, like EXISTS, except for those with sublinks nested in the WHERE
 clause (the planner would put the correlation below the semi or anti join,
 and so it would not pull up the subquery).  With --no-composite, the IN
@@ -419,7 +444,16 @@ The CSV file has a row for each query, with the columns:
                                 LIMIT, DISTINCT), planned as separate join
                                 problems (also counted as derived)
     wrappers                    number of subqueries wrapping a table
+    distinct                    number of SELECT DISTINCT and DISTINCT ON
+                                subqueries
     self_joins                  number of duplicate tables
+    key_joins                   number of joins (and sublinks) matching all
+                                the columns of a unique key
+    partial_key_joins           number of joins matching only some of the
+                                columns of a unique key
+    expr_key_joins              number of joins matching all the columns of
+                                a unique key, one through an expression
+                                the planner can't prove uniqueness with
     join_clauses                number of generated join clauses
     join_pairs                  number of pairs of relations joined by a
                                 join clause

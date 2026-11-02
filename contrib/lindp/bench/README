@@ -186,7 +186,9 @@ query are random:
   - EXISTS, NOT EXISTS, IN, NOT IN and ANY sublinks (composite and
     correlated IN too), in WHERE and in ON clauses (pulled up as semi and
     anti joins, except for NOT IN with nullable expressions), with subqueries
-    joining one or more relations, and sublinks nested in them (see below)
+    joining one or more relations (some with FULL joins, derived tables,
+    LATERAL items and PlaceHolderVars, like the FROM clause), and sublinks
+    nested in them (see below)
   - outer joins reduced to anti joins by IS NULL quals, e.g. LEFT JOIN b
     ON ... WHERE b.id IS NULL (see below)
   - a random number of join clauses: foreign key joins, joins on the id
@@ -213,13 +215,24 @@ of inner, left, right and cross joins (with join clauses and restrictions as
 in the FROM clause), and may contain other sublinks, in its WHERE clause or
 in the ON clauses of its joins, nested to any depth.  E.g. NOT EXISTS with
 an EXISTS in its subquery becomes an anti join with a semi join on its right
-side.  EXISTS and NOT EXISTS sublinks are correlated by join clauses in the
-WHERE clauses of their subqueries.  A nested sublink references only the
-relations of the subquery it's nested in (the planner would not pull up a
-sublink referencing relations of both, and so it would be planned as a
-separate join problem).  The WHERE clause of a subquery also references the
-relation on the nullable side of each of its left and right joins (when
-that's a single relation) by a non-strict join clause, e.g. coalesce(a.x,
+side.  The subqueries of some sublinks (rich ones, with a probability chosen
+for each query) also have the other features of the FROM clause: FULL joins,
+derived tables (LATERAL ones too, pulled up by the planner or not), LATERAL
+subqueries and functions, simple subqueries with an extra column, and extra
+columns of subqueries on the nullable side of outer joins (PlaceHolderVars).
+Their LATERAL items reference only the relations of the subquery, and the
+sublinks nested in them may also be in the WHERE clauses of their derived
+tables (except for the LATERAL ones pulled up by the planner).  EXISTS and
+NOT EXISTS sublinks are correlated by join clauses in the WHERE clauses of
+their subqueries (referencing the relations under FULL joins through merged
+columns, see below).  A nested sublink references only the relations of the
+subquery (or of the derived table) it's nested in (the planner would not
+pull up a sublink referencing relations of both, and so it would be planned
+as a separate join problem).  The WHERE clause of a subquery also references
+the relation on the nullable side of each of its left and right joins, and
+on both sides of its FULL joins (a strict clause may reduce those to left or
+right joins), when that's a single relation, or a derived table not pulled
+up by the planner, by a non-strict join clause, e.g. coalesce(a.x,
 constant) = b.y, so that the planner does not remove the join.  With
 --no-semijoin, the EXISTS and IN sublinks are replaced by NOT EXISTS and NOT
 IN (the queries are the same otherwise, except for the nulls of NOT IN, see
@@ -255,8 +268,10 @@ NULL columns of tables (not on the nullable side of an outer join, and
 referenced directly, not through subqueries), and columns restricted by IS
 NOT NULL in the WHERE clause of the subquery.  For most NOT IN sublinks, the
 expressions it can't prove not null are wrapped in coalesce(expr, constant),
-and so are the returned columns, or they are restricted by IS NOT NULL, so
-that the planner turns the sublink into an anti join.  The other NOT IN
+and so are the returned columns, or they are restricted by IS NOT NULL (but
+not the merged columns of FULL joins, IS NOT NULL proves only a plain column
+not null), so that the planner turns the sublink into an anti join.  The
+other NOT IN
 sublinks compare a nullable expression (or nullif(expr, constant)), and
 remain SubPlans, with the subquery planned separately (as a separate join
 problem).
@@ -313,7 +328,8 @@ relations under FULL joins, which are put above them (except for those on
 the nullable side of FULL joins reduced to anti joins, see above).  Sublinks
 are not put into the ON clauses of FULL joins (they would not be pulled up),
 and LATERAL subqueries do not reference the left side of a FULL join (that's
-not allowed).
+not allowed).  The subqueries of rich sublinks (see above) have FULL joins
+too.
 
 The benchmark sets
 
@@ -411,6 +427,9 @@ The CSV file has a row for each query, with the columns:
                                 maximum of join_pairs (N * (N - 1) / 2)
     filters                     number of restrictions
     standard_error, lindp_error the error message (for failures)
+
+The numbers of the features (joins, LATERAL items, functions, derived tables,
+wrappers, etc.) include those in the subqueries of sublinks.
 
 The ratio join_pairs / max_join_pairs is the density of the join graph (1 for
 a clique).  A pair of relations is joined if they're referenced by the same

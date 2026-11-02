@@ -57,8 +57,8 @@ CSV_FIELDS = [
     'from_items', 'shape', 'density', 'left_joins', 'right_joins',
     'full_joins', 'cross_joins',
     'lateral', 'functions', 'semi_joins', 'anti_joins', 'subplans',
-    'outer_anti_joins', 'derived', 'wrappers', 'self_joins', 'join_clauses',
-    'join_pairs', 'max_join_pairs', 'filters',
+    'outer_anti_joins', 'derived', 'fenced_lateral', 'wrappers', 'self_joins',
+    'join_clauses', 'join_pairs', 'max_join_pairs', 'filters',
     'standard_error', 'lindp_error',
 ]
 
@@ -389,8 +389,9 @@ class Join(Node):
 
 class Derived(Node):
     """
-    A subquery in FROM (pulled up by the planner) wrapping a join tree,
-    possibly LATERAL.
+    A subquery in FROM wrapping a join tree, possibly LATERAL.  The planner
+    pulls it up, except for a LATERAL one with a fence (OFFSET 0, ORDER BY
+    ... LIMIT, or DISTINCT), planned as a separate join problem.
     """
 
     def __init__(self, alias, child):
@@ -398,6 +399,9 @@ class Derived(Node):
         self.child = child
         self.quals = []
         self.exposed = []           # (rel, column name) exposed by it
+        self.fence = None           # offset, limit or distinct (not pulled up)
+        self.order_by = None        # ORDER BY expression (limit)
+        self.limit = None           # LIMIT (limit)
         self.lateral = False
         self.visible = []           # relations it may reference (LATERAL)
         self.anchor = []            # candidates for the first correlation
@@ -476,24 +480,28 @@ class QueryGenerator:
     PlaceHolderVar, when pulled up to the nullable side of an outer join).
     Subtrees may be wrapped in subqueries (pulled up by the planner), LATERAL
     ones too, and the inner joins at the top of a subquery are sometimes
-    written as a FROM list.  The LATERAL subqueries not pulled up and the
-    LATERAL functions within LATERAL subqueries may reference the relations
-    those are LATERAL to.  Subtrees on the nullable side of outer joins may
-    be joined to FROM-less LATERAL subqueries (removed by the planner), and
-    subqueries there may get an extra column, a constant or an expression of
-    their relations and of the relations they are LATERAL to (some are then
-    correlated only by it).  The extra columns become PlaceHolderVars
-    evaluated at the subtrees, and are referenced in the target list and in
-    join clauses.  Each join gets a clause connecting its two sides
-    (preferably a foreign key join, or a join of the id columns, making
-    equivalence classes of many relations), except that a join of a LATERAL
-    item may be ON true, joined only by the lateral references.  Extra join
-    clauses may be added anywhere, making the query graph cyclic.  Some join
-    clauses are complex, referencing three or four relations (a.x + c.z =
-    b.y, a.x + c.z = b.y + d.w), some clauses of two relations have an
-    expression of both on one side (a.x + b.z = b.y), and the clauses of
-    outer joins may reference the nullable sides of lower outer joins on
-    their non-nullable side.
+    written as a FROM list.  Some subtrees are wrapped in LATERAL subqueries
+    the planner does not pull up, with OFFSET 0, ORDER BY ... LIMIT or
+    DISTINCT, correlated with one to three relations they are LATERAL to,
+    preferably outputs of other LATERAL items, and sometimes with the extra
+    column of a preceding one (see correlate_fenced).  The LATERAL
+    subqueries not pulled up and the LATERAL functions within LATERAL
+    subqueries may reference the relations those are LATERAL to.  Subtrees
+    on the nullable side of outer joins may be joined to FROM-less LATERAL
+    subqueries (removed by the planner), and subqueries there may get an
+    extra column, a constant or an expression of their relations and of the
+    relations they are LATERAL to (some are then correlated only by it).
+    The extra columns become PlaceHolderVars evaluated at the subtrees, and
+    are referenced in the target list and in join clauses.  Each join gets a
+    clause connecting its two sides (preferably a foreign key join, or a
+    join of the id columns, making equivalence classes of many relations),
+    except that a join of a LATERAL item may be ON true, joined only by the
+    lateral references.  Extra join clauses may be added anywhere, making
+    the query graph cyclic.  Some join clauses are complex, referencing
+    three or four relations (a.x + c.z = b.y, a.x + c.z = b.y + d.w), some
+    clauses of two relations have an expression of both on one side (a.x +
+    b.z = b.y), and the clauses of outer joins may reference the nullable
+    sides of lower outer joins on their non-nullable side.
 
     The subquery of a sublink joins one or more relations, by a random join
     tree of inner, left, right and cross joins (with join clauses as above),
@@ -551,15 +559,18 @@ class QueryGenerator:
     All the subqueries and sublinks are pulled up by the planner, and so with
     the collapse limits set high enough, the query is a single join problem
     of all its relations, except for the NOT IN sublinks that may return
-    nulls (SubPlans, their subqueries are separate join problems).  Lateral
-    subqueries with OFFSET 0, LIMIT or aggregates are planned separately, but
-    contain only a single table, and count as one relation of the join
-    problem.  LATERAL subqueries wrapping joins (and the FROM-less ones)
-    reference only relations within the lowest outer join containing them
-    (the planner would not pull them up otherwise), and semi and anti joins
-    count as outer joins in this regard.  So they have no sublinks in WHERE,
-    and sublinks in ON clauses above them are put there only if the semi or
-    anti join includes the relations they reference.
+    nulls (SubPlans, their subqueries are separate join problems), and the
+    LATERAL subqueries with a fence wrapping joins (separate join problems,
+    each a single relation of the join problem containing it, see
+    choose_fence).  Lateral subqueries with OFFSET 0, LIMIT or aggregates
+    are planned separately, but contain only a single table, and count as
+    one relation of the join problem.  The other LATERAL subqueries wrapping
+    joins (and the FROM-less ones) reference only relations within the
+    lowest outer join containing them (the planner would not pull them up
+    otherwise), and semi and anti joins count as outer joins in this regard.
+    So they have no sublinks in WHERE, and sublinks in ON clauses above them
+    are put there only if the semi or anti join includes the relations they
+    reference.
 
     FULL joins are generated only with full_joins, because the planner plans
     the two sides of each FULL join as separate join problems, and the FULL
@@ -678,6 +689,13 @@ class QueryGenerator:
         if self.antijoins:
             p['anti'] = Random('%s/anti' % self.rng_key).choice(
                 [0.0, 0.0, 0.2, 0.5])
+        # probability of a join subtree wrapped in a LATERAL subquery not
+        # pulled up by the planner (see wrap_derived), only in queries with
+        # LATERAL subqueries, drawn using a separate random number generator
+        p['fence'] = 0.0
+        if p['lateral']:
+            p['fence'] = Random('%s/fence' % self.rng_key).choice(
+                [0.0, 0.15, 0.3, 0.5])
         # probability of an extra join clause for each pair of relations
         # (drawn only for dense queries, so that sparse ones are the same)
         p['dense'] = 0.0
@@ -780,6 +798,18 @@ class QueryGenerator:
                 if not self.hidden(r, self.lca(r.leaf, node))]
 
     @staticmethod
+    def fenced(node, root):
+        """
+        Is the node within a derived table with a fence (see wrap_derived)
+        within the subtree (or the subtree itself)?
+        """
+        while node is not root and node.parent is not None:
+            node = node.parent
+            if isinstance(node, Derived) and node.fence:
+                return True
+        return False
+
+    @staticmethod
     def lowest_outer_join(node):
         """
         The lowest outer join containing the node (on either side), within
@@ -812,11 +842,13 @@ class QueryGenerator:
         Can a semi or anti join be placed above the node?  The planner would
         not pull up LATERAL derived tables (and FROM-less subqueries) within
         it, referencing relations outside of it (a semi or anti join is an
-        outer join in this regard).
+        outer join in this regard).  That does not matter for the derived
+        tables with a fence, which the planner does not pull up anyway.
         """
         within = self.rels_of(node)
         return all(r in within for d in self.derived + self.values
-                   if (isinstance(d, Values) or d.lateral) and
+                   if (isinstance(d, Values) or
+                       (d.lateral and not d.fence)) and
                    self.lca(node, d) is node for r in d.refs)
 
     @staticmethod
@@ -907,9 +939,10 @@ class QueryGenerator:
         Reference to a column of a relation, from a place within the given
         derived tables, where the relation may be outside some of them (a
         relation visible to a LATERAL derived table, referenced from within
-        it).
+        it).  The relation may also be a derived table or a FROM-less
+        subquery, with the extra column v (as in ref).
         """
-        chain = self.chain(rel.leaf)
+        chain = self.chain(rel.leaf if isinstance(rel, Rel) else rel)
         k = 0
         while k < min(len(chain), len(scope)) and chain[k] is scope[k]:
             k += 1
@@ -1208,14 +1241,48 @@ class QueryGenerator:
         return join
 
     def wrap_derived(self):
-        """Wrap random join subtrees in subqueries."""
-        for join in self.preorder_joins():
-            if self.rng.random() >= self.p['derived']:
+        """
+        Wrap random join subtrees in subqueries.  Some subtrees (at most
+        three) are wrapped in LATERAL subqueries the planner does not pull up
+        (see choose_fence), chosen using separate random number generators,
+        so that the other subqueries are the same.
+        """
+        fenced = 0
+        for i, join in enumerate(self.preorder_joins()):
+            wrap = self.rng.random() < self.p['derived']
+            fence = None
+            if self.p['fence'] and fenced < 3:
+                with self.side_rng('fence/%d' % i):
+                    fence = self.choose_fence(join)
+            if not wrap and fence is None:
                 continue
             parent = join.parent
             d = Derived('d%d' % (len(self.derived) + 1), join)
+            d.fence = fence
+            if fence is not None:
+                fenced += 1
             self.replace(join, parent, d)
             self.derived.append(d)
+
+    def choose_fence(self, join):
+        """
+        The fence of a LATERAL subquery to wrap the join subtree in, or None:
+        OFFSET 0, ORDER BY ... LIMIT, or DISTINCT, with which the planner
+        does not pull up the subquery, and plans it as a separate join
+        problem (with the references to the relations outside as parameters).
+        The subtree has at most half of the relations of the FROM clause (at
+        least two), so that the rest of the query remains a large join
+        problem, and some relations visible to it (see visible_rels), or it's
+        within a subquery like that, which has some.
+        """
+        rng = self.rng
+        if rng.random() >= self.p['fence'] or \
+                len(self.rels_of(join)) > max(2, len(self.from_rels) // 2):
+            return None
+        if not self.visible_rels(join) and \
+                not any(d.fence for d in self.chain(join)):
+            return None
+        return rng.choice(['offset', 'limit', 'distinct'])
 
     def replace(self, node, parent, new):
         """Put the new node in place of the node (a child of parent)."""
@@ -1252,7 +1319,13 @@ class QueryGenerator:
         may not, the planner would not pull up the derived table if their
         quals end up under an outer join within it).
         """
-        return [r for d in self.chain(node) if d.lateral for r in d.visible]
+        result = []
+        for d in self.chain(node):
+            if d.lateral:
+                for r in d.visible:
+                    if r not in result:
+                        result.append(r)
+        return result
 
     def choose_leaf_kinds(self):
         rng = self.rng
@@ -1371,9 +1444,21 @@ class QueryGenerator:
         The ones on the nullable side of an outer join are made LATERAL more
         often, as their extra columns (see choose_derived_extra) referencing
         the relations they are LATERAL to make PlaceHolderVars with lateral
-        references.
+        references.  The derived tables with a fence (see choose_fence) are
+        all LATERAL, and they may reference any relation visible to them, and
+        to the LATERAL derived tables containing them (see outer_visible),
+        as the planner does not pull them up anyway.
         """
         for d in self.derived:
+            if d.fence:
+                d.visible = self.visible_rels(d)
+                for r in self.outer_visible(d):
+                    if r not in d.visible:
+                        d.visible.append(r)
+                d.lateral = bool(d.visible)
+                if d.lateral:
+                    d.anchor = self.correlated(d, d.visible)
+                continue
             visible = self.visible_rels(d)
             oj = self.lowest_outer_join(d)
             if oj is not None:
@@ -1466,7 +1551,8 @@ class QueryGenerator:
             inside = self.rels_of(node)
             cands = [r for r in inside
                      if r.kind in ('plain', 'wrapper', 'semi') and
-                     not self.nulled(r.leaf, node)]
+                     not self.nulled(r.leaf, node) and
+                     not self.fenced(r.leaf, node)]
             hosts = self.anti_hosts(join, top)
             if not cands or not hosts or \
                     any((r.extra_rels | r.lateral_rels) & set(inside)
@@ -1493,8 +1579,9 @@ class QueryGenerator:
         derived tables and the ON clauses of inner joins above the join, up
         to the ON clause of the lowest outer join with the join on its
         nullable side (the planner does not pass the quals above it down to
-        that side), or else top.  None above a FULL join (the planner passes
-        no quals through it).
+        that side), or to the WHERE clause of the lowest derived table with a
+        fence (planned separately), or else top.  None above a FULL join (the
+        planner passes no quals through it).
         """
         hosts = []
         node = join
@@ -1502,6 +1589,8 @@ class QueryGenerator:
             parent = node.parent
             if isinstance(parent, Derived):
                 hosts.append((parent.quals, self.chain(parent) + [parent]))
+                if parent.fence:
+                    return hosts
             elif parent.kind == 'full':
                 return hosts
             elif parent.kind == 'inner':
@@ -1581,14 +1670,21 @@ class QueryGenerator:
         (see phv_expr), more often for LATERAL ones.  The column of a LATERAL
         derived table may reference its anchor relations, and the derived
         table is then sometimes correlated only through the column (no WHERE
-        clause).
+        clause).  The derived tables with a fence (see choose_fence) get the
+        column often, even when not on the nullable side of an outer join (a
+        plain column of the subquery, but an output of a LATERAL item, see
+        lateral_columns), and are always correlated in WHERE.
         """
         rng = self.rng
         for d in self.derived:
             prob = self.p['phv']
             if d.lateral:
                 prob = min(1.0, 2 * prob)
-            if not self.nulled(d, None) or rng.random() >= prob:
+            if d.fence:
+                prob = max(prob, 0.5)
+            elif not self.nulled(d, None):
+                continue
+            if rng.random() >= prob:
                 continue
             scope = self.chain(d)
 
@@ -1598,12 +1694,13 @@ class QueryGenerator:
             def oref(r, col, d=d, scope=scope):
                 if r not in d.refs:
                     d.refs.append(r)
-                return self.ref(r, col, scope)
+                return self.outer_ref(r, col, scope)
 
             d.extra_expr, d.extra_rels, kind = self.phv_expr(
                 self.rels_of(d.child), d.anchor if d.lateral else [], iref,
                 oref, d)
-            if kind in ('mixed', 'outer') and rng.random() < 0.5:
+            if kind in ('mixed', 'outer') and not d.fence and \
+                    rng.random() < 0.5:
                 d.uncorrelated = True
 
     def add_phv_clauses(self):
@@ -1612,10 +1709,12 @@ class QueryGenerator:
         the nullable side of outer joins, i.e. PlaceHolderVars.  A strict
         reference to the column of a FROM-less subquery reduces the outer
         join (the PlaceHolderVar is evaluated at a single relation, as far as
-        the outer join reduction is concerned), so it's wrapped in coalesce()
-        except occasionally.  The column of any subquery on the nullable side
-        of an outer join reduced to an anti join is null in all rows (see
-        hidden), so it's always wrapped then.
+        the outer join reduction is concerned), and so does one to the column
+        of a derived table with a fence (a plain column of the subquery, not
+        pulled up), so it's wrapped in coalesce() except occasionally.  The
+        column of any subquery on the nullable side of an outer join reduced
+        to an anti join is null in all rows (see hidden), so it's always
+        wrapped then.
         """
         rng = self.rng
         for node in self.derived + self.values:
@@ -1635,8 +1734,9 @@ class QueryGenerator:
             self.begin_clause(a, a)
             x = ref(a, rng.choice(a.cols()).name)
             y = self.ref(node, 'v', [])
-            if (isinstance(node, Values) and
-                    rng.random() >= self.p['nullable_ok']) or \
+            single = isinstance(node, Values) or \
+                (node.fence is not None and self.nulled(node, None))
+            if (single and rng.random() >= self.p['nullable_ok']) or \
                     self.hidden(node, None):
                 y = 'coalesce(%s, %d)' % (y, rng.randint(0, 10))
             self.where.append('%s = %s' % (x, y))
@@ -1831,7 +1931,7 @@ class QueryGenerator:
         join reduced to an anti join outside them (see unhidden).  The
         correlation of a LATERAL derived table goes into its WHERE clause
         (there's none for a derived table correlated only through its extra
-        column).
+        column), see correlate_fenced for those with a fence.
         """
         rng = self.rng
         for rel in self.from_rels:
@@ -1854,6 +1954,9 @@ class QueryGenerator:
                                                   fourth, own=rel))
 
         for d in self.derived:
+            if d.fence:
+                self.correlate_fenced(d)
+                continue
             if not d.lateral or d.uncorrelated:
                 continue
             scope = self.chain(d)
@@ -1875,6 +1978,117 @@ class QueryGenerator:
                 fourth = self.third_rel(visible, (other, third), False)
                 ref = self.merged_refs(dref, [(a, d.child)])
                 d.quals.append(self.join_clause(a, other, ref, third, fourth))
+
+    def correlate_fenced(self, d):
+        """
+        Correlation of a LATERAL derived table with a fence (see choose_fence)
+        in its WHERE clause: join clauses with one to three relations visible
+        to it (see choose_lateral_derived), preferably outputs of LATERAL
+        items (see lateral_outputs), and sometimes an equality with the extra
+        column v of a LATERAL item preceding it (see lateral_columns).  The
+        planner plans the subquery separately, with the references to the
+        relations outside as parameters.  With LIMIT, the subquery gets ORDER
+        BY a column of one of its relations.
+        """
+        rng = self.rng
+        scope = self.chain(d)
+        inner = self.rels_of(d.child)
+        if d.fence == 'limit':
+            r = rng.choice(inner)
+            d.order_by = self.ref(r, rng.choice(r.cols()).name, scope + [d])
+            t = rng.random()
+            if t < 0.3:
+                d.limit = 1
+            elif t < 0.7:
+                d.limit = rng.randint(2, 10)
+            else:
+                d.limit = rng.randint(10, 1000)
+        visible = self.unhidden(d.visible, d)
+        anchor = self.unhidden(d.anchor, d) or visible
+        if not visible:
+            return
+        outputs = self.lateral_outputs(d, visible)
+
+        def dref(r, col):
+            if r in inner:
+                return self.ref(r, col, scope + [d])
+            if r not in d.refs:
+                d.refs.append(r)
+            return self.outer_ref(r, col, scope)
+
+        def pick(rels):
+            outs = [r for r in rels if r in outputs]
+            if outs and rng.random() < 0.6:
+                return rng.choice(outs)
+            return rng.choice(rels)
+
+        t = rng.random()
+        n = 1 if t < 0.2 else 2 if t < 0.7 else 3
+        others = [pick(anchor)]
+        while len(others) < n:
+            rest = [r for r in visible if r not in others]
+            if not rest:
+                break
+            others.append(pick(rest))
+        for other in others:
+            a = rng.choice(self.prefer_nonnullable(inner, d.child))
+            third = self.third_rel(visible, (other,), False)
+            fourth = self.third_rel(visible, (other, third), False)
+            ref = self.merged_refs(dref, [(a, d.child)])
+            d.quals.append(self.join_clause(a, other, ref, third, fourth))
+
+        cols = self.lateral_columns(d)
+        if not self.complex_clauses:
+            cols = [x for x in cols if len(x.extra_rels) <= 1]
+        if cols and rng.random() < 0.5:
+            x = rng.choice(cols)
+            a = rng.choice(self.prefer_nonnullable(inner, d.child))
+            ref = self.merged_refs(dref, [(a, d.child)])
+            self.nclauses += 1
+            self.begin_clause(a, a)
+            d.quals.append('%s = %s' % (ref(a, rng.choice(a.cols()).name),
+                                        self.outer_ref(x, 'v', scope)))
+            self.end_clause()
+
+    def lateral_outputs(self, d, rels):
+        """
+        The relations (of the given ones, visible to the derived table) that
+        are outputs of LATERAL items: LATERAL subqueries and functions, and
+        the relations of LATERAL derived tables (not containing the derived
+        table).
+        """
+        chain = self.chain(d)
+        return [r for r in rels
+                if r.kind == 'lateral' or
+                (r.kind == 'function' and r.flavor == 'lateral') or
+                any(x.lateral for x in self.chain(r.leaf) if x not in chain)]
+
+    def lateral_columns(self, d):
+        """
+        LATERAL items with an extra column v the derived table may reference:
+        FROM-less subqueries and LATERAL derived tables on the left side of
+        the inner and left joins it is on the right side of (or in the
+        preceding FROM items), within the innermost derived table containing
+        it, except those on the nullable side of an outer join reduced to an
+        anti join (see hidden).
+        """
+        nodes = []
+        node = d
+        while node.parent is not None:
+            parent = node.parent
+            if isinstance(parent, Derived):
+                break
+            if node is parent.right and parent.kind not in ('right', 'full'):
+                nodes.extend(self.nodes(parent.left))
+            node = parent
+        else:
+            for item in self.items[:self.items.index(node)]:
+                nodes.extend(self.nodes(item))
+        return [x for x in nodes
+                if (isinstance(x, Values) or
+                    (isinstance(x, Derived) and x.lateral)) and
+                x.extra_expr is not None and
+                not self.hidden(x, self.lca(x, d))]
 
     def semi_kind(self):
         """
@@ -1926,10 +2140,11 @@ class QueryGenerator:
         join is pulled up above (None for the whole query).  The sublink may
         reference only relations of the subtree, the planner would not pull
         it up otherwise.  A top-level sublink goes to the WHERE clause of the
-        query or of a (non-LATERAL) derived table, or to the ON clause of a
-        join (not of a FULL join, the planner would not pull it up).  A
-        nested sublink goes to the WHERE clause of the subquery it's nested
-        in, or to the ON clause of one of its joins.
+        query or of a derived table (not of a LATERAL one pulled up by the
+        planner, see semi_safe), or to the ON clause of a join (not of a FULL
+        join, the planner would not pull it up).  A nested sublink goes to
+        the WHERE clause of the subquery it's nested in, or to the ON clause
+        of one of its joins.
         """
         rng = self.rng
         t = rng.random()
@@ -1942,7 +2157,7 @@ class QueryGenerator:
             return block.parent.quals, [], block.parent.tree
         joins = [j for j in self.joins if j.kind not in ('cross', 'full')
                  and self.semi_safe(self.semi_wrapped(j))]
-        derived = [d for d in self.derived if not d.lateral]
+        derived = [d for d in self.derived if not d.lateral or d.fence]
         if joins and t < 0.25:
             join = rng.choice(joins)
             return join.quals, self.chain(join), self.semi_wrapped(join)
@@ -2475,6 +2690,7 @@ class QueryGenerator:
                             if b.kind == 'not in' and not b.nonnull),
             'outer_anti_joins': sum(1 for j in joins if j.anti is not None),
             'derived': len(self.derived),
+            'fenced_lateral': sum(1 for d in self.derived if d.fence),
             'wrappers': sum(1 for r in self.from_rels if r.kind == 'wrapper'),
             'self_joins': len(tables) - len(set(tables)),
             'join_clauses': self.nclauses,
@@ -2625,12 +2841,18 @@ class QueryGenerator:
                 quals = flat[1] + quals
             else:
                 sql_from = self.render_tree(node.child, indent + 4)
-            sql = '%s(SELECT %s\n%s  FROM %s' % (
-                'LATERAL ' if node.lateral else '', ', '.join(cols), pad,
-                sql_from)
+            sql = '%s(SELECT %s%s\n%s  FROM %s' % (
+                'LATERAL ' if node.lateral else '',
+                'DISTINCT ' if node.fence == 'distinct' else '',
+                ', '.join(cols), pad, sql_from)
             if quals:
                 sql += '\n%s  WHERE %s' % (pad, ('\n%s    AND ' % pad).join(
                     self.render_qual(q, len(pad) + 8) for q in quals))
+            if node.fence == 'offset':
+                sql += '\n%s  OFFSET 0' % pad
+            elif node.fence == 'limit':
+                sql += '\n%s  ORDER BY %s LIMIT %d' % (pad, node.order_by,
+                                                       node.limit)
             return sql + ') AS %s' % node.alias
         left = self.render_tree(node.left, indent)
         right = self.render_tree(node.right, indent + 2)

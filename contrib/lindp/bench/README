@@ -157,6 +157,14 @@ query are random:
     LATERAL (correlated in WHERE, and pulled up by the planner), with the
     inner joins at the top of the subquery sometimes written as a FROM list
     (FROM a, b WHERE ...)
+  - LATERAL derived tables not pulled up by the planner (OFFSET 0, ORDER BY
+    ... LIMIT or DISTINCT), planned as separate join problems (possibly
+    nested), correlated with one to three relations they are LATERAL to
+    (including those the LATERAL derived tables containing them are LATERAL
+    to), preferably outputs of other LATERAL items (LATERAL subqueries,
+    functions and derived tables), and sometimes with the extra column v
+    (see below) of a preceding LATERAL item; they often have an extra column
+    v themselves, even when not on the nullable side of an outer join
   - LATERAL subqueries, pulled up by the planner or not (OFFSET 0, LIMIT,
     aggregates), some with a column computed from the referenced relations;
     the ones not pulled up (and LATERAL functions) within LATERAL derived
@@ -260,7 +268,8 @@ side (on a random side of a FULL join), e.g. t1 LEFT JOIN t2 ON (...) WHERE
 t2.id IS NULL.  The qual is in the WHERE clause (of the query, of a derived
 table, or of the subquery of a sublink), or in the ON clause of an inner join
 above the outer join, or of the lowest outer join with it on its nullable
-side (the planner does not pass the quals above that join down to it).  The
+side (the planner does not pass the quals above that join down to it), but
+not above the lowest derived table not pulled up containing it.  The
 relations on the nullable side are null in all rows above the join, so the
 clauses above it (and the LATERAL subqueries and functions outside it) do
 not reference them, except for a few non-strict references, e.g.
@@ -312,8 +321,8 @@ The benchmark sets
     that each query is planned as a single join problem of all its relations
     (all the subqueries and sublinks are pulled up, the FROM-less subqueries
     are removed, and the LATERAL subqueries planned separately contain a
-    single table), unless the query has FULL joins, or NOT IN sublinks
-    planned as SubPlans (see above)
+    single table), unless the query has FULL joins, NOT IN sublinks planned
+    as SubPlans, or LATERAL derived tables not pulled up (see above)
   - geqo = off, so that the standard join search is used for any number of
     relations, and with --geqo also geqo_threshold = 2 (see below)
   - lindp.min_relations = 2, so that LinDP++ is used for any join problem
@@ -348,9 +357,11 @@ With --verify, the queries planned successfully by LinDP++ are planned once
 more with client_min_messages = debug1, and the join_problems column lists
 the sizes of the join problems planned by LinDP++, in the order of planning
 (e.g. "12" for a single problem of 12 relations, "2+7" for a FULL join of
-two tables, and a problem of the FULL join and six other relations, or "3+9"
+two tables, and a problem of the FULL join and six other relations, "3+9"
 for a NOT IN SubPlan with a subquery of three relations, and a problem of
-the other nine relations).
+the other nine relations, or "4+9" for a LATERAL derived table of four
+relations not pulled up, and a problem of the derived table and the other
+eight relations).
 
 
 Results
@@ -387,6 +398,10 @@ The CSV file has a row for each query, with the columns:
                                 by IS NULL quals (also counted as left,
                                 right or full joins)
     derived                     number of subqueries wrapping joins
+    fenced_lateral              number of LATERAL subqueries wrapping joins
+                                not pulled up by the planner (OFFSET 0,
+                                LIMIT, DISTINCT), planned as separate join
+                                problems (also counted as derived)
     wrappers                    number of subqueries wrapping a table
     self_joins                  number of duplicate tables
     join_clauses                number of generated join clauses

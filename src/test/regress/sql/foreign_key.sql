@@ -2669,6 +2669,57 @@ WITH cte AS (
   UPDATE fkpart13_t2_p1 SET part_id = part_id
 ) UPDATE fkpart13_t1 SET a = 2 WHERE a = 1;
 
+-- The FK column type, and its implicit cast to the PK column type. The cast
+-- function is harmless for now; the FK setup below does run it.
+CREATE TYPE fkenum AS ENUM ('a', 'b');
+
+CREATE FUNCTION enum_to_int4(fkenum, int4, bool) RETURNS int4
+    LANGUAGE sql VOLATILE AS $$ SELECT 1 $$;
+
+CREATE CAST (fkenum AS int4) WITH FUNCTION enum_to_int4(fkenum, int4, bool)
+    AS IMPLICIT;
+
+-- enum -> int4 foreign key. There is no "int4 = fkenum" operator, so we
+-- fall back on the implicit cast and records int4eq as the FK-side equality
+-- operator, so every "did the key change?" test has to run enum_to_int4().
+CREATE TABLE pk (id int4 PRIMARY KEY);
+INSERT INTO pk VALUES (1);
+
+CREATE TABLE fk (id int4 PRIMARY KEY, n int4, val fkenum REFERENCES pk (id));
+
+-- The two fk rows have to be committed before the UPDATE below, otherwise
+-- RI_FKey_fk_upd_check_required() short-circuits without comparing the keys.
+INSERT INTO fk VALUES (1, 0, 'a'), (2, 0, 'a');
+
+-- Now make the cast function re-entrant: its first statement updates the other
+-- referencing row, whose RI check reaches enum_to_int4() through the very same
+-- cached FmgrInfo, and its second statement is the one that produces the
+-- function's result.  The recursion is bounded by the data: the nested UPDATE
+-- touches row 2, and only row 1 is updated once (see the WHERE n = 0 guard).
+CREATE OR REPLACE FUNCTION enum_to_int4(fkenum, int4, bool) RETURNS int4
+    LANGUAGE sql VOLATILE AS $outer$
+  UPDATE fk SET n = n + 1 WHERE id = 2 AND n = 0;
+  SELECT 1;
+$outer$;
+
+UPDATE fk SET n = n + 1 WHERE id = 1;
+
+-- Same, but re-enter enum_to_int4() while its body is still being planned:
+-- the planner evaluates the immutable wrapper, whose nested UPDATE runs the
+-- RI check on row 2 before enum_to_int4()'s cache entry is complete.
+CREATE FUNCTION fk_upd_row2() RETURNS int4
+    LANGUAGE sql VOLATILE AS $$
+  UPDATE fk SET n = n + 1 WHERE id = 2 AND n = 1;
+  SELECT 1;
+$$;
+CREATE FUNCTION fk_upd_row2_imm() RETURNS int4
+    LANGUAGE sql IMMUTABLE AS $$ SELECT fk_upd_row2() $$;
+CREATE OR REPLACE FUNCTION enum_to_int4(fkenum, int4, bool) RETURNS int4
+    LANGUAGE sql VOLATILE AS $$ SELECT fk_upd_row2_imm() $$;
+
+UPDATE fk SET n = n + 1 WHERE id = 1;
+SELECT * FROM fk ORDER BY id;
+
 DROP SCHEMA fkpart13 CASCADE;
 RESET search_path;
 

@@ -220,6 +220,10 @@ static void postquel_sub_params(SQLFunctionCachePtr fcache,
 static Datum postquel_get_single_result(TupleTableSlot *slot,
 										FunctionCallInfo fcinfo,
 										SQLFunctionCachePtr fcache);
+static Datum fmgr_sql_inner(FunctionCallInfo fcinfo,
+							SQLFunctionCachePtr fcache,
+							MemoryContext tscontext,
+							bool randomAccess);
 static void sql_compile_error_callback(void *arg);
 static void sql_exec_error_callback(void *arg);
 static void ShutdownSQLFunction(Datum arg);
@@ -545,9 +549,17 @@ init_sql_fcache(FunctionCallInfo fcinfo, bool lazyEvalOK)
 	 * (initially containing null pointers).  The cache must live as long as
 	 * the FmgrInfo, so it goes in fn_mcxt.  Also set up a memory context
 	 * callback that will be invoked when fn_mcxt is deleted.
+	 *
+	 * If we find an active cache we have somehow managed to re-entrantly call
+	 * this SQL function through the same FmgrInfo used by another,
+	 * still-active execution.  This can happen for example during evaluation
+	 * of RI triggers, but not during normal recursive function invocations.
+	 * If this happens we leak the old cache entry for the life of its memory
+	 * context which should be fine since this is an edge case unlikely to be
+	 * hit in non-adversarial workloads.
 	 */
 	fcache = finfo->fn_extra;
-	if (fcache == NULL)
+	if (fcache == NULL || fcache->active)
 	{
 		fcache = (SQLFunctionCache *)
 			MemoryContextAllocZero(finfo->fn_mcxt, sizeof(SQLFunctionCache));
@@ -556,28 +568,6 @@ init_sql_fcache(FunctionCallInfo fcinfo, bool lazyEvalOK)
 		fcache->mcb.arg = fcache;
 		MemoryContextRegisterResetCallback(finfo->fn_mcxt, &fcache->mcb);
 		finfo->fn_extra = fcache;
-	}
-
-	/*
-	 * If the SQLFunctionCache is marked as active, we must have errored out
-	 * of a prior execution.  Reset state.  (It might seem that we could also
-	 * reach this during recursive invocation of a SQL function, but we won't
-	 * because that case won't involve re-use of the same FmgrInfo.)
-	 */
-	if (fcache->active)
-	{
-		/*
-		 * In general, this stanza should clear all the same fields that
-		 * ShutdownSQLFunction would.  Note we must clear fcache->cplan
-		 * without doing ReleaseCachedPlan, because error cleanup from the
-		 * prior execution would have taken care of releasing that plan.
-		 * Likewise, if tstore is still set then it is pointing at garbage.
-		 */
-		fcache->cplan = NULL;
-		fcache->eslist = NULL;
-		fcache->tstore = NULL;
-		fcache->shutdown_reg = false;
-		fcache->active = false;
 	}
 
 	/*
@@ -1577,13 +1567,9 @@ Datum
 fmgr_sql(PG_FUNCTION_ARGS)
 {
 	SQLFunctionCachePtr fcache;
-	ErrorContextCallback sqlerrcontext;
 	MemoryContext tscontext;
 	bool		randomAccess;
 	bool		lazyEvalOK;
-	bool		pushed_snapshot;
-	execution_state *es;
-	TupleTableSlot *slot;
 	Datum		result;
 
 	/* Check call context */
@@ -1623,6 +1609,51 @@ fmgr_sql(PG_FUNCTION_ARGS)
 
 	/* Mark fcache as active */
 	fcache->active = true;
+
+	PG_TRY();
+	{
+		result = fmgr_sql_inner(fcinfo, fcache, tscontext, randomAccess);
+
+		/* Mark fcache as inactive */
+		fcache->active = false;
+	}
+	PG_CATCH();
+	{
+		/*
+		 * The function failed, so reset the cache state right away; the next
+		 * execution using this FmgrInfo must not see stale (and by then
+		 * dangling) state.
+		 *
+		 * In general, this stanza should clear all the same fields that
+		 * ShutdownSQLFunction would.  Note we must clear fcache->cplan
+		 * without doing ReleaseCachedPlan, because error cleanup from the
+		 * prior execution would have taken care of releasing that plan.
+		 * Likewise, if tstore is still set then it is pointing at garbage.
+		 */
+		fcache->cplan = NULL;
+		fcache->eslist = NULL;
+		fcache->tstore = NULL;
+		fcache->shutdown_reg = false;
+		fcache->active = false;
+
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+
+	return result;
+}
+
+/*
+ * If this function fails we need to reset the function cache entry
+ */
+static Datum
+fmgr_sql_inner(FunctionCallInfo fcinfo, SQLFunctionCachePtr fcache, MemoryContext tscontext, bool randomAccess)
+{
+	ErrorContextCallback sqlerrcontext;
+	bool		pushed_snapshot;
+	execution_state *es;
+	TupleTableSlot *slot;
+	Datum		result;
 
 	/* Remember info that we might need later to construct tuplestore */
 	fcache->tscontext = tscontext;
@@ -1879,9 +1910,6 @@ fmgr_sql(PG_FUNCTION_ARGS)
 	 */
 	if (es == NULL)
 		fcache->eslist = NULL;
-
-	/* Mark fcache as inactive */
-	fcache->active = false;
 
 	error_context_stack = sqlerrcontext.previous;
 

@@ -150,8 +150,8 @@ Queries
 Each query joins RELATIONS relations: the tables in random order (with a
 foreign key between consecutive tables, when possible), with some tables
 replaced by duplicates (self-joins, sometimes many copies of one or two
-tables), and some replaced by set-returning functions.  The features of each
-query are random:
+tables), and some replaced by set-returning functions, VALUES lists or
+recursive CTEs.  The features of each query are random:
 
   - the shape of the join tree (left-deep, right-deep, bushy, random)
   - inner, left, right, FULL and cross joins
@@ -166,16 +166,23 @@ query are random:
     nested), correlated with one to three relations they are LATERAL to
     (including those the LATERAL derived tables containing them are LATERAL
     to), preferably outputs of other LATERAL items (LATERAL subqueries,
-    functions and derived tables), and sometimes with the extra column v
-    (see below) of a preceding LATERAL item; they often have an extra column
-    v themselves, even when not on the nullable side of an outer join
+    functions, VALUES lists and derived tables), and sometimes with the
+    extra column v (see below) of a preceding LATERAL item; they often have
+    an extra column v themselves, even when not on the nullable side of an
+    outer join
   - LATERAL subqueries, pulled up by the planner or not (OFFSET 0, LIMIT,
     aggregates), some with a column computed from the referenced relations;
-    the ones not pulled up (and LATERAL functions) within LATERAL derived
-    tables may reference the relations the derived tables are LATERAL to
+    the ones not pulled up (and LATERAL functions and VALUES lists) within
+    LATERAL derived tables may reference the relations the derived tables
+    are LATERAL to
   - joins of LATERAL items with no join clause (ON true), correlated only by
     the references to the left side
   - generate_series() functions in FROM, LATERAL or with constant arguments
+    (some WITH ORDINALITY)
+  - VALUES lists (with duplicate rows and NULLs), LATERAL VALUES lists,
+    other set-returning functions (unnest() of one or more arrays, ROWS
+    FROM (), jsonb_to_recordset()), LATERAL or not, and references to
+    recursive CTEs, instead of some of the tables (see below)
   - simple subqueries with an extra (computed or constant) column, pulled up
     by the planner (with PlaceHolderVars under outer joins)
   - SELECT DISTINCT subqueries of one to three columns of a table (an id,
@@ -239,8 +246,9 @@ an EXISTS in its subquery becomes an anti join with a semi join on its right
 side.  The subqueries of some sublinks (rich ones, with a probability chosen
 for each query) also have the other features of the FROM clause: FULL joins,
 derived tables (LATERAL ones too, pulled up by the planner or not), LATERAL
-subqueries and functions, simple subqueries with an extra column, and extra
-columns of subqueries on the nullable side of outer joins (PlaceHolderVars).
+subqueries and functions, VALUES lists and recursive CTEs (see below),
+simple subqueries with an extra column, and extra columns of subqueries on
+the nullable side of outer joins (PlaceHolderVars).
 Their LATERAL items reference only the relations of the subquery, and the
 sublinks nested in them may also be in the WHERE clauses of their derived
 tables (except for the LATERAL ones pulled up by the planner).  EXISTS and
@@ -356,6 +364,39 @@ and LATERAL subqueries do not reference the left side of a FULL join (that's
 not allowed).  The subqueries of rich sublinks (see above) have FULL joins
 too.
 
+Some tables (in the FROM clause, and in the subqueries of rich sublinks) are
+replaced by other relations, with a probability chosen for each query (except
+for the queries of plain inner joins):
+
+  - VALUES lists of two to twenty rows, with the id and some of the other
+    columns of the table (with the same names, joined like the table),
+    constants in their ranges and NULLs, and sometimes duplicate rows (the
+    planner pulls up the subquery, and plans a Values Scan)
+  - LATERAL VALUES lists of two to six rows and one to three columns, with
+    values referencing columns of the relations they are LATERAL to,
+    constants and NULLs (the planner plans a Values Scan parameterized by
+    the referenced relations)
+  - unnest() of an array (of constants, or LATERAL, with elements
+    referencing the relations it is LATERAL to), unnest() of two or three
+    arrays (padded with NULLs to the longest one), ROWS FROM () of two or
+    three functions (generate_series(), unnest(), and jsonb_to_recordset()
+    with a column definition list), or jsonb_to_recordset() alone (not
+    LATERAL), some WITH ORDINALITY
+  - references to recursive CTEs (WITH RECURSIVE) with the columns of the
+    table and the depth of the recursion: the rows of the table (usually
+    restricted, sometimes joined to another table), and recursively the rows
+    of the table linked to the rows found so far (preferably by foreign keys,
+    directly or through another table), by UNION ALL or UNION, up to a depth
+    of two to five (a CTE is sometimes referenced by more than one relation)
+
+The columns of the LATERAL VALUES lists and of the functions with the ids of
+a table are named and joined like foreign keys referencing it (e.g. t3_id),
+the other ones are v1, v2, etc. (v for generate_series() alone, and n for
+the ordinality).  The planner plans each term of a recursive CTE as a
+separate join problem (the recursive one with a WorkTable Scan), once for
+all the references to the CTE (CTE Scans).  Security-barrier views,
+TABLESAMPLE and foreign tables are not generated.
+
 The benchmark sets
 
   - join_collapse_limit and from_collapse_limit to RELATIONS (at least 8), so
@@ -363,7 +404,8 @@ The benchmark sets
     (all the subqueries and sublinks are pulled up, the FROM-less subqueries
     are removed, and the LATERAL subqueries planned separately contain a
     single table), unless the query has FULL joins, NOT IN sublinks planned
-    as SubPlans, or LATERAL derived tables not pulled up (see above)
+    as SubPlans, LATERAL derived tables not pulled up, or recursive CTEs
+    (see above)
   - geqo = off, so that the standard join search is used for any number of
     relations, and with --geqo also geqo_threshold = 2 (see below)
   - lindp.min_relations = 2, so that LinDP++ is used for any join problem
@@ -400,9 +442,11 @@ the sizes of the join problems planned by LinDP++, in the order of planning
 (e.g. "12" for a single problem of 12 relations, "2+7" for a FULL join of
 two tables, and a problem of the FULL join and six other relations, "3+9"
 for a NOT IN SubPlan with a subquery of three relations, and a problem of
-the other nine relations, or "4+9" for a LATERAL derived table of four
+the other nine relations, "4+9" for a LATERAL derived table of four
 relations not pulled up, and a problem of the derived table and the other
-eight relations).
+eight relations, or "2+3+12" for a recursive CTE with a non-recursive term
+joining two tables and a recursive term joining the WorkTable Scan and two
+tables, and a problem of 12 relations, one of them the CTE Scan).
 
 
 Results
@@ -427,8 +471,14 @@ The CSV file has a row for each query, with the columns:
     left_joins, right_joins, full_joins, cross_joins
                                 number of joins of each type (including
                                 the joins in sublinks)
-    lateral                     number of LATERAL subqueries and functions
-    functions                   number of functions in FROM
+    lateral                     number of LATERAL subqueries, functions and
+                                VALUES lists
+    functions                   number of set-returning functions in FROM
+    rows_from                   number of functions with multiple calls
+                                (ROWS FROM (), unnest() of multiple arrays)
+    ordinality                  number of functions WITH ORDINALITY
+    values_lists                number of VALUES lists (LATERAL ones too)
+    recursive_ctes              number of recursive CTEs
     semi_joins                  number of EXISTS / IN / ANY sublinks
                                 (including the nested ones)
     anti_joins                  number of NOT EXISTS sublinks, and of NOT
@@ -462,8 +512,8 @@ The CSV file has a row for each query, with the columns:
     filters                     number of restrictions
     standard_error, lindp_error the error message (for failures)
 
-The numbers of the features (joins, LATERAL items, functions, derived tables,
-wrappers, etc.) include those in the subqueries of sublinks.
+The numbers of the features (joins, LATERAL items, functions, VALUES lists,
+derived tables, wrappers, etc.) include those in the subqueries of sublinks.
 
 The ratio join_pairs / max_join_pairs is the density of the join graph (1 for
 a clique).  A pair of relations is joined if they're referenced by the same

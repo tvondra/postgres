@@ -56,7 +56,8 @@ CSV_FIELDS = [
     'cost_ratio', 'join_problems',
     'from_items', 'shape', 'density', 'left_joins', 'right_joins',
     'full_joins', 'cross_joins',
-    'lateral', 'functions', 'semi_joins', 'anti_joins', 'subplans',
+    'lateral', 'functions', 'rows_from', 'ordinality', 'values_lists',
+    'recursive_ctes', 'semi_joins', 'anti_joins', 'subplans',
     'outer_anti_joins', 'derived', 'fenced_lateral', 'wrappers', 'distinct',
     'self_joins', 'key_joins', 'partial_key_joins', 'expr_key_joins',
     'join_clauses', 'join_pairs', 'max_join_pairs', 'filters',
@@ -431,14 +432,50 @@ class DistinctTable:
         return [c for c in self.columns if c.kind == 'fk']
 
 
+class Source:
+    """
+    A VALUES list, a set-returning function or a recursive CTE, in place of
+    a table (see choose_source): its columns, some of them copied from the
+    table (like) with their foreign keys, or foreign keys in the domain of
+    the referenced values (see domain_of), the estimated number of rows,
+    and no primary key (nor unique keys).
+    """
+
+    pk = False
+    keys = []
+    uniques = []
+
+    def __init__(self, columns, rows, like=None, nfuncs=1, ordinality=False,
+                 coldef=False):
+        self.columns = columns
+        self.rows = rows
+        self.like = like            # table the columns are copied from
+        self.nfuncs = nfuncs        # functions (ROWS FROM, unnest of arrays)
+        self.ordinality = ordinality    # WITH ORDINALITY (the column n)
+        self.coldef = coldef        # with a column definition list
+
+    def fks(self):
+        return [c for c in self.columns if c.kind == 'fk']
+
+
+class Cte(Source):
+    """A recursive CTE (see make_cte), with the columns of the table."""
+
+    def __init__(self, name, columns, rows, like):
+        super().__init__(columns, rows, like)
+        self.name = name
+        self.sql = None             # the CTE (name AS (...))
+
+
 class Rel:
     """A relation (range table entry) of a generated query."""
 
     def __init__(self, table):
-        self.table = table          # Table (SetFunction for a function)
+        self.table = table          # Table (SetFunction, Source, ...)
         self.alias = None
         self.pos = 0
-        self.kind = 'plain'         # plain, wrapper, lateral, function or semi
+        # plain, wrapper, lateral, function, values, cte or semi
+        self.kind = 'plain'
         self.flavor = None          # kind of the lateral subquery / function
         self.distinct = None        # distinct or on (see choose_distinct)
         self.distinct_on = []       # the DISTINCT ON columns
@@ -452,7 +489,7 @@ class Rel:
         self.extra_expr = None
         self.extra_rels = set()     # other relations the extra references
         self.lateral_rels = set()   # relations the function / extra reference
-        self.func = None            # the function call (function)
+        self.func = None            # the function call (or VALUES list)
 
     def cols(self):
         if self.extra is not None:
@@ -593,7 +630,8 @@ class QueryGenerator:
     into semi and anti joins.  The FROM clause has one or more items, each a
     random join tree (left-deep, right-deep, bushy) of inner, left, right and
     cross joins.  Leaves of the trees are tables (sometimes many copies of
-    the same table), set-returning functions (LATERAL or not), simple
+    the same table), set-returning functions (LATERAL or not), VALUES lists
+    (LATERAL or not) and recursive CTEs (see choose_source), simple
     subqueries (pulled up by the planner), and LATERAL subqueries (pulled up
     or not), whose output may reference another relation (a lateral
     PlaceHolderVar, when pulled up to the nullable side of an outer join).
@@ -754,6 +792,7 @@ class QueryGenerator:
         self.blocks = []            # all SemiBlocks (nested ones too)
         self.nderived = 0           # derived tables (for unique aliases)
         self.nvalues = 0            # FROM-less subqueries (likewise)
+        self.ctes = []              # recursive CTEs (Cte, see make_cte)
         self.nclauses = 0
         self.nfilters = 0
         self.key_joins = collections.Counter()  # by coverage (key_cover)
@@ -785,7 +824,8 @@ class QueryGenerator:
             'nullable_ok': rng.choice([0.0, 0.05, 0.2]),
             'order_by': rng.random() < 0.1,
         }
-        if rng.random() < 0.25:
+        plain = rng.random() < 0.25
+        if plain:
             # plain inner joins
             p.update(outer=0.0, right=0.0, cross=0.0, lateral=0.0, semi=0.0,
                      wrapper=0.0, derived=0.0, items=0.0, function=0.0,
@@ -837,6 +877,13 @@ class QueryGenerator:
         unique = Random('%s/unique' % self.rng_key)
         p['distinct'] = unique.choice([0.0, 0.1, 0.2, 0.4])
         p['unique'] = unique.choice([0.0, 0.2, 0.4, 0.7])
+        # probability of a table replaced by a VALUES list, a set-returning
+        # function or a recursive CTE (see choose_source), except in queries
+        # of plain inner joins, drawn using a separate random number generator
+        p['source'] = 0.0
+        if not plain:
+            p['source'] = Random('%s/source' % self.rng_key).choice(
+                [0.0, 0.0, 0.1, 0.2, 0.4])
         # probability of an extra join clause for each pair of relations
         # (drawn only for dense queries, so that sparse ones are the same)
         p['dense'] = 0.0
@@ -1177,9 +1224,33 @@ class QueryGenerator:
         return merged
 
     @staticmethod
+    def fk_target(rel):
+        """
+        The table the foreign keys joining the relation by its id reference:
+        its table, or the table a VALUES list or a CTE copies the columns of
+        (see Source).
+        """
+        return getattr(rel.table, 'like', None) or rel.table
+
+    @staticmethod
     def fk_linked(a, b):
-        return any(c.ref is b.table for c in a.table.fks()) or \
-            any(c.ref is a.table for c in b.table.fks())
+        target = QueryGenerator.fk_target
+        return any(c.ref is target(b) for c in a.table.fks()) or \
+            any(c.ref is target(a) for c in b.table.fks())
+
+    @staticmethod
+    def domain_of(rel, col):
+        """
+        The table whose ids the values of the column of the relation are (a
+        foreign key references it, or it's the id of the table), or None.
+        """
+        if col.kind == 'fk':
+            return col.ref
+        if col.kind == 'id':
+            t = getattr(rel.table, 'base', None) or \
+                QueryGenerator.fk_target(rel)
+            return t if isinstance(t, Table) else None
+        return None
 
     @staticmethod
     def key(rel):
@@ -1227,8 +1298,9 @@ class QueryGenerator:
         def cols(rel):
             return rel.table.columns if rel is own else rel.cols()
 
-        fks = [(c, False) for c in a.table.fks() if c.ref is b.table] + \
-            [(c, True) for c in b.table.fks() if c.ref is a.table]
+        fks = [(c, False) for c in a.table.fks()
+               if c.ref is self.fk_target(b)] + \
+            [(c, True) for c in b.table.fks() if c.ref is self.fk_target(a)]
         if fks and rng.random() < self.p['fk']:
             c, reverse = rng.choice(fks)
             if reverse:
@@ -1717,6 +1789,10 @@ class QueryGenerator:
                 else:
                     rel.extra_expr = '%s.%s' % (rel.alias, c.name)
                     rel.extra = Column('v', 'extra', c.lo, c.hi, c.nullable)
+            if self.p['source'] and \
+                    rel.kind in ('plain', 'semi', 'function'):
+                with self.side_rng('source/%d' % rel.pos):
+                    self.choose_source(rel, outer)
 
     def make_function(self, rel, outer):
         """
@@ -1749,6 +1825,471 @@ class QueryGenerator:
             hi = int(round(math.exp(rng.uniform(0, math.log(10000)))))
             rel.func = 'generate_series(1, %d)' % hi
         rel.table = SetFunction(Column('v', 'attr', lo, hi, False))
+
+    def choose_source(self, rel, outer):
+        """
+        Replace the table of the relation (in FROM, or in a sublink) by a
+        VALUES list (see make_values), a LATERAL VALUES list (see
+        make_lateral_values), another set-returning function (see make_srf)
+        or a reference to a recursive CTE (see make_cte), with probability
+        p['source'], or add WITH ORDINALITY to its generate_series() (see
+        make_function).  The LATERAL ones (when there are relations visible
+        to the relation, see make_function) reference the visible relations.
+        The choices are made using a separate random number generator (see
+        choose_leaf_kinds), so that the queries are the same otherwise.
+        """
+        rng = self.rng
+        if rel.kind == 'function':
+            if rng.random() < 0.3:
+                v = rel.table.columns[0]
+                rows = max(1, v.hi - v.lo + 1)
+                rel.func += ' WITH ORDINALITY'
+                rel.table = Source([v, Column('n', 'attr', 1, rows, False)],
+                                   rows, ordinality=True)
+            return
+        if rng.random() >= self.p['source']:
+            return
+        lateral = bool(rel.visible or outer) and rng.random() < 0.5
+        t = rng.random()
+        if t < 0.35 and lateral:
+            self.make_lateral_values(rel, outer)
+        elif t < 0.35:
+            self.make_values(rel)
+        elif t < 0.75:
+            self.make_srf(rel, outer, lateral)
+        else:
+            self.make_cte(rel)
+
+    @staticmethod
+    def column_name(domain, names):
+        """
+        A name for a column of a VALUES list or a function, not in names
+        (added to them): t<K>_id for the ids of a table (see domain_of), or
+        v<N> (the position of the column).
+        """
+        name = 't%d_id' % domain.num if domain is not None else None
+        if name is None or name in names:
+            name = 'v%d' % (len(names) + 1)
+        names.append(name)
+        return name
+
+    def domain_column(self, domain, col, names):
+        """
+        A column of a VALUES list or a function with the values of the column
+        col: a foreign key referencing the table of the ids (domain, see
+        domain_of), or another column with the range of col.
+        """
+        name = self.column_name(domain, names)
+        if domain is not None:
+            return Column(name, 'fk', 1, domain.rows, False, ref=domain)
+        return Column(name, 'attr', col.lo, col.hi, False)
+
+    def constant_column(self, names):
+        """
+        A column of a VALUES list or a function with constants in the domain
+        of a random column of a random table (see domain_column).
+        """
+        t = self.rng.choice(self.schema.tables)
+        c = self.rng.choice(t.columns)
+        domain = c.ref if c.kind == 'fk' else t if c.kind == 'id' else None
+        return self.domain_column(domain, c, names)
+
+    def lateral_column(self, rel, other, names):
+        """
+        A column of a LATERAL VALUES list or function with the values of a
+        random column of the relation other (visible to rel), and the
+        candidates for its other values (see column_values): the columns of
+        the relations visible to rel in the same domain (see domain_of).
+        Returns the column, the candidates, and the first value (the column
+        of other).
+        """
+        c = self.rng.choice(other.cols())
+        domain = self.domain_of(other, c)
+        cands = [(r, x) for r in rel.visible for x in r.cols()
+                 if self.domain_of(r, x) is domain]
+        return self.domain_column(domain, c, names), cands, (other, c)
+
+    def column_values(self, rel, n, col, cands=(), first=None):
+        """
+        n values (SQL) of a column of a VALUES list, or the elements of an
+        array: constants in the range of the column col (sometimes from a
+        small pool, so that there are duplicates), NULLs, and with candidates
+        (a LATERAL VALUES list or function) references to their columns, as
+        (relation, column) pairs, the first value referencing first (if not
+        None).  A reference to a column not in the domain of a table (see
+        domain_of) is sometimes plus a constant.  At least one value is not
+        NULL (the type of a column of NULLs would be text).  The referenced
+        relations are referenced by rel (see lateral_rels).  Returns the
+        values, and the column (col with the range of the values, nullable
+        if some of them may be NULL).
+        """
+        rng = self.rng
+        scope = self.chain(rel.leaf) if cands or first else None
+        pool = None
+        if rng.random() < 0.3:
+            pool = [rng.randint(col.lo, col.hi)
+                    for _ in range(rng.randint(1, 3))]
+        nulls = rng.choice([0.0, 0.0, 0.15, 0.3])
+        values, lo, hi, nullable = [], [], [], False
+        for i in range(n):
+            pick = None
+            if i == 0 and first is not None:
+                pick = first
+            elif cands and rng.random() < 0.5:
+                pick = rng.choice(cands)
+            if pick is not None:
+                r, c = pick
+                rel.lateral_rels.add(r)
+                if c.name == 'v':
+                    rel.lateral_rels.update(r.extra_rels)
+                x = self.outer_ref(r, c.name, scope)
+                k = 0
+                if col.kind != 'fk' and rng.random() < 0.3:
+                    k = rng.randint(1, 10)
+                    x = '%s + %d' % (x, k)
+                values.append(x)
+                lo.append(c.lo + k)
+                hi.append(c.hi + k)
+                nullable = nullable or c.nullable or \
+                    self.nullable_within(r, None)
+            elif rng.random() < nulls:
+                values.append('NULL')
+                nullable = True
+            else:
+                v = rng.choice(pool) if pool else rng.randint(col.lo, col.hi)
+                values.append(str(v))
+                lo.append(v)
+                hi.append(v)
+        if not lo:
+            v = rng.randint(col.lo, col.hi)
+            values[rng.below(n)] = str(v)
+            lo, hi = [v], [v]
+            nullable = 'NULL' in values
+        return values, Column(col.name, col.kind, min(lo), max(hi),
+                              nullable, ref=col.ref)
+
+    def values_list(self, rel, n, specs):
+        """
+        The rows of a VALUES list (SQL) of n rows, and its columns, given as
+        (column, candidates, first value) triples (see column_values),
+        sometimes with some of the rows duplicated.
+        """
+        rng = self.rng
+        dups = 0
+        if rng.random() < 0.4:
+            dups = rng.randint(1, max(1, n // 3))
+        data, columns = [], []
+        for col, cands, first in specs:
+            values, col = self.column_values(rel, n - dups, col, cands, first)
+            data.append(values)
+            columns.append(col)
+        rows = [list(r) for r in zip(*data)]
+        if dups:
+            rows += [rng.choice(rows) for _ in range(dups)]
+            rng.shuffle(rows)
+        return ', '.join('(%s)' % ', '.join(r) for r in rows), columns
+
+    def make_values(self, rel):
+        """
+        Replace the table by a VALUES list of two to twenty rows, with the id
+        and some of the other columns of the table (with the same names and
+        foreign keys, see fk_target), constants in their ranges and NULLs
+        (see column_values), and sometimes duplicate rows.  The planner pulls
+        up the subquery, and plans a Values Scan (with the exact number of
+        rows).
+        """
+        rng = self.rng
+        t = rel.table
+        cols = [t.columns[0]] + [c for c in t.columns[1:]
+                                 if rng.random() < 0.6]
+        n = rng.randint(2, 6) if rng.random() < 0.6 else rng.randint(7, 20)
+        rows, columns = self.values_list(rel, n,
+                                         [(c, (), None) for c in cols])
+        rel.kind = 'values'
+        rel.flavor = 'constant'
+        rel.func = '(VALUES %s)' % rows
+        rel.table = Source(columns, n, like=t)
+
+    def make_lateral_values(self, rel, outer):
+        """
+        Replace the table by a LATERAL VALUES list of one to three columns
+        and two to six rows, referencing the relations visible to it (see
+        make_function): the first value of each column references a random
+        column of a visible relation (an anchor relation, see correlated,
+        for the first column), and the other values columns in the same
+        domain (see lateral_column), constants and NULLs.  The planner pulls
+        up the subquery, and plans a Values Scan parameterized by the
+        referenced relations.
+        """
+        rng = self.rng
+        rel.kind = 'values'
+        rel.flavor = 'lateral'
+        rel.visible = rel.visible + outer
+        rel.anchor = self.correlated(rel.leaf, rel.visible)
+        t = rng.random()
+        ncols = 1 if t < 0.5 else 2 if t < 0.85 else 3
+        names = []
+        specs = [self.lateral_column(rel, rng.choice(rel.anchor if i == 0
+                                                     else rel.visible),
+                                     names)
+                 for i in range(ncols)]
+        n = rng.randint(2, 6)
+        rows, columns = self.values_list(rel, n, specs)
+        rel.func = 'LATERAL (VALUES %s)' % rows
+        rel.table = Source(columns, n)
+
+    def srf_array(self, rel, anchored, names):
+        """
+        An array (SQL) of one to twenty elements (see column_values) for
+        unnest(): constants in the domain of a random column (see
+        constant_column), or for a LATERAL function (sometimes, always if
+        anchored) elements referencing the relations visible to rel (the
+        first one an anchor relation, if anchored, see lateral_column).
+        Returns the array, the column of unnest(), and the number of
+        elements.
+        """
+        rng = self.rng
+        n = rng.randint(1, 6) if rng.random() < 0.7 else rng.randint(7, 20)
+        cands, first = (), None
+        if rel.flavor == 'lateral' and (anchored or rng.random() < 0.5):
+            other = rng.choice(rel.anchor if anchored else rel.visible)
+            col, cands, first = self.lateral_column(rel, other, names)
+        else:
+            col = self.constant_column(names)
+        values, col = self.column_values(rel, n, col, cands, first)
+        return 'ARRAY[%s]' % ', '.join(values), col, n
+
+    def srf_series(self, rel, anchored, names):
+        """
+        generate_series() (SQL) for ROWS FROM (), with constant arguments, or
+        for a LATERAL function (sometimes, always if anchored) with an
+        argument referencing a visible relation (an anchor relation, if
+        anchored), as in make_function.  Returns the call, its column, and
+        the (estimated) number of rows.
+        """
+        rng = self.rng
+        name = self.column_name(None, names)
+        if rel.flavor == 'lateral' and (anchored or rng.random() < 0.5):
+            other = rng.choice(rel.anchor if anchored else rel.visible)
+            rel.lateral_rels.add(other)
+            c = rng.choice(other.cols())
+            if c.name == 'v':
+                rel.lateral_rels.update(other.extra_rels)
+            x = self.outer_ref(other, c.name, self.chain(rel.leaf))
+            if rng.random() < 0.5:
+                call = 'generate_series(1, %s)' % x
+                lo, hi = 1, max(c.hi, 1)
+            else:
+                k = rng.randint(0, 10)
+                call = 'generate_series(%s, %s + %d)' % (x, x, k)
+                lo, hi = c.lo, c.hi + k
+            rows = 1000
+        else:
+            lo = 1
+            hi = int(round(math.exp(rng.uniform(0, math.log(1000)))))
+            call = 'generate_series(1, %d)' % hi
+            rows = hi
+        return call, Column(name, 'attr', lo, hi, False), rows
+
+    def srf_recordset(self, names):
+        """
+        jsonb_to_recordset() (SQL) of one to six records of one to three
+        columns (constants and NULLs, see constant_column, and the nulls of
+        the keys missing in some records), without the column definition
+        list.  Returns the call, the columns, and the number of records.
+        """
+        rng = self.rng
+        n = rng.randint(1, 6)
+        t = rng.random()
+        ncols = 1 if t < 0.4 else 2 if t < 0.8 else 3
+        cols, data = [], []
+        for _ in range(ncols):
+            values, col = self.column_values(None, n,
+                                             self.constant_column(names))
+            cols.append(col)
+            data.append(values)
+        records = []
+        for i in range(n):
+            pairs = []
+            for col, values in zip(cols, data):
+                if values[i] == 'NULL' and rng.random() < 0.5:
+                    continue        # a missing key is null too
+                pairs.append('"%s": %s' % (
+                    col.name, 'null' if values[i] == 'NULL' else values[i]))
+            records.append('{%s}' % ', '.join(pairs))
+        return ("jsonb_to_recordset('[%s]')" % ', '.join(records), cols, n)
+
+    @staticmethod
+    def coldef(cols):
+        """A column definition list of the (integer) columns."""
+        return ', '.join('%s int' % c.name for c in cols)
+
+    def make_srf(self, rel, outer, lateral):
+        """
+        Replace the table by a set-returning function other than
+        generate_series() (see make_function), LATERAL or not: unnest() of an
+        array (see srf_array), unnest() of two or three arrays (padded with
+        NULLs to the longest one), ROWS FROM () of two or three functions
+        (generate_series(), unnest() and jsonb_to_recordset() with a column
+        definition list), or jsonb_to_recordset() alone (not LATERAL), its
+        column definition list in the alias (see Source), and some of them
+        WITH ORDINALITY (a column n, not allowed with jsonb_to_recordset()
+        alone).  The first argument of a LATERAL function references an
+        anchor relation (see correlated), the other arguments reference the
+        relations visible to it (see make_function) or are constants.  The
+        columns of the arrays with the ids of a table (see domain_of) are
+        foreign keys referencing it.  The planner estimates the number of
+        rows of unnest() of an array (constant or not) exactly, and of
+        jsonb_to_recordset() as 100.
+        """
+        rng = self.rng
+        rel.kind = 'function'
+        rel.flavor = 'lateral' if lateral else 'constant'
+        if lateral:
+            rel.visible = rel.visible + outer
+            rel.anchor = self.correlated(rel.leaf, rel.visible)
+        names = []
+        t = rng.random()
+        nfuncs, coldef = 1, False
+        if t < 0.4:
+            arr, col, rows = self.srf_array(rel, True, names)
+            func = 'unnest(%s)' % arr
+            cols = [col]
+        elif t < 0.65:
+            nfuncs = rng.randint(2, 3)
+            arrays = [self.srf_array(rel, i == 0, names)
+                      for i in range(nfuncs)]
+            rows = max(n for _, _, n in arrays)
+            func = 'unnest(%s)' % ', '.join(a for a, _, _ in arrays)
+            cols = [c for _, c, _ in arrays]
+            for _, c, n in arrays:
+                c.nullable = c.nullable or n < rows
+        elif t < 0.9 or lateral:
+            nfuncs = rng.randint(2, 3)
+            calls, cols, counts = [], [], []
+            for i in range(nfuncs):
+                x = rng.random()
+                if x < 0.4:
+                    call, col, n = self.srf_series(rel, i == 0, names)
+                    fcols = [col]
+                elif x < 0.8 or (lateral and i == 0):
+                    arr, col, n = self.srf_array(rel, i == 0, names)
+                    call, fcols = 'unnest(%s)' % arr, [col]
+                else:
+                    call, fcols, n = self.srf_recordset(names)
+                    call += ' AS (%s)' % self.coldef(fcols)
+                calls.append(call)
+                cols += fcols
+                counts.append((fcols, n))
+            rows = max(n for _, n in counts)
+            for fcols, n in counts:
+                for c in fcols:
+                    c.nullable = c.nullable or n != rows or rows == 1000
+            func = 'ROWS FROM (%s)' % ', '.join(calls)
+        else:
+            func, cols, rows = self.srf_recordset(names)
+            coldef = True
+        ordinality = not coldef and rng.random() < 0.3
+        if ordinality:
+            func += ' WITH ORDINALITY'
+            cols.append(Column('n', 'attr', 1, max(rows, 1), False))
+        rel.func = ('LATERAL ' if lateral else '') + func
+        rel.table = Source(cols, rows, nfuncs=nfuncs, ordinality=ordinality,
+                           coldef=coldef)
+
+    def cte_link(self, x, xa, y, ya):
+        """
+        A join clause linking the rows of tables x and y (aliases xa and ya)
+        in a recursive CTE: a foreign key of one referencing the other, or
+        (sometimes, or if there's no such) foreign keys of both referencing
+        the same table, otherwise an equality of other columns (with
+        overlapping ranges, if possible).
+        """
+        rng = self.rng
+        links = ['%s.%s = %s.id' % (xa, c.name, ya)
+                 for c in x.fks() if c.ref is y] + \
+            ['%s.id = %s.%s' % (xa, ya, c.name)
+             for c in y.fks() if c.ref is x]
+        if not links or rng.random() < 0.3:
+            links += ['%s.%s = %s.%s' % (xa, c.name, ya, d.name)
+                      for c in x.fks() for d in y.fks() if c.ref is d.ref]
+        if links:
+            return rng.choice(links)
+        a = rng.choice(x.columns)
+        cols = [c for c in y.columns if c.lo <= a.hi and a.lo <= c.hi]
+        b = rng.choice(cols or y.columns)
+        return '%s.%s = %s.%s' % (xa, a.name, ya, b.name)
+
+    def make_cte(self, rel):
+        """
+        Replace the table by a reference to a recursive CTE (WITH RECURSIVE)
+        with the columns of the table (see fk_target) and the depth of the
+        recursion: the rows of the table (sometimes joined to another table,
+        usually restricted, see filter_clause), and recursively the rows of
+        the table linked to the rows found so far, directly or through
+        another table (preferably one linked by a foreign key, see
+        cte_link), by UNION ALL or UNION, up to a depth of two to five.  The
+        same CTE is sometimes referenced again for another copy of the
+        table.  The planner plans each term of the CTE as a separate join
+        problem (with a WorkTable Scan in the recursive one), and the CTE
+        once (a CTE Scan for each reference).  The restrictions of the CTE do
+        not count as restrictions of the query (nor as the equality with a
+        constant, see filter_clause).
+        """
+        rng = self.rng
+        t = rel.table
+        rel.kind = 'cte'
+        same = [c for c in self.ctes if c.like is t]
+        if same and rng.random() < 0.5:
+            rel.table = rng.choice(same)
+            return
+        depth = rng.randint(2, 5)
+        cte = Cte('c%d' % (len(self.ctes) + 1),
+                  t.columns + [Column('depth', 'attr', 1, depth, False)],
+                  t.rows, t)
+        linked = [u for u in self.schema.tables
+                  if any(c.ref is u for c in t.fks()) or
+                  any(c.ref is t for c in u.fks())]
+
+        def other():
+            if linked and rng.random() < 0.8:
+                return rng.choice(linked)
+            return rng.choice(self.schema.tables)
+
+        def restriction(alias, table):
+            c = rng.choice(table.columns)
+            return self.filter_clause(c, '%s.%s' % (alias, c.name))
+
+        saved = self.eq_const, self.nfilters
+        cols = ', '.join('s.%s' % c.name for c in t.columns)
+        init = ['SELECT %s, 1 AS depth' % cols, 'FROM %s AS s' % t.name]
+        if rng.random() < 0.3:
+            u = other()
+            init.append('  JOIN %s AS u ON (%s)'
+                        % (u.name, self.cte_link(t, 's', u, 'u')))
+        if rng.random() < 0.8:
+            init.append('WHERE %s' % restriction('s', t))
+        rec = ['SELECT %s, w.depth + 1' % cols, 'FROM %s AS w' % cte.name]
+        if rng.random() < 0.6:
+            rec.append('  JOIN %s AS s ON (%s)'
+                       % (t.name, self.cte_link(t, 'w', t, 's')))
+        else:
+            u = other()
+            rec.append('  JOIN %s AS u ON (%s)'
+                       % (u.name, self.cte_link(t, 'w', u, 'u')))
+            rec.append('  JOIN %s AS s ON (%s)'
+                       % (t.name, self.cte_link(u, 'u', t, 's')))
+        quals = ['w.depth < %d' % depth]
+        if rng.random() < 0.3:
+            quals.append(restriction('s', t))
+        rec.append('WHERE %s' % ' AND '.join(quals))
+        self.eq_const, self.nfilters = saved
+        cte.sql = '%s AS (\n%s\n  %s\n%s)' % (
+            cte.name, '\n'.join('    ' + x for x in init),
+            'UNION ALL' if rng.random() < 0.7 else 'UNION',
+            '\n'.join('    ' + x for x in rec))
+        self.ctes.append(cte)
+        rel.table = cte
 
     def lateral_extra(self, rel):
         """
@@ -2508,7 +3049,8 @@ class QueryGenerator:
         chain = self.chain(d)
         return [r for r in rels
                 if r.kind == 'lateral' or
-                (r.kind == 'function' and r.flavor == 'lateral') or
+                (r.kind in ('function', 'values') and
+                 r.flavor == 'lateral') or
                 any(x.lateral for x in self.chain(r.leaf) if x not in chain)]
 
     def lateral_columns(self, d):
@@ -2644,11 +3186,12 @@ class QueryGenerator:
         The subqueries of some sublinks (rich ones, chosen using separate
         random number generators, so that the other subqueries are the same)
         get the features of the FROM clause: FULL joins, derived tables (some
-        LATERAL, some with a fence), LATERAL subqueries and functions,
-        wrappers, and FROM-less subqueries and extra columns of derived
-        tables (PlaceHolderVars).  They reference only the relations of the
-        subquery (the correlation is only in its WHERE clause), as the
-        planner would not pull up the sublink otherwise.
+        LATERAL, some with a fence), LATERAL subqueries and functions, VALUES
+        lists and recursive CTEs (see choose_source), wrappers, and FROM-less
+        subqueries and extra columns of derived tables (PlaceHolderVars).
+        They reference only the relations of the subquery (the correlation
+        is only in its WHERE clause), as the planner would not pull up the
+        sublink otherwise.
         """
         self.split_blocks(list(self.semi_rels), None)
         places = []
@@ -2952,9 +3495,10 @@ class QueryGenerator:
                 x = rng.choice(outer.cols()).name
         else:
             fks = [c for c in outer.table.fks()
-                   if c.ref is a.table and 'id' not in taken]
+                   if c.ref is self.fk_target(a) and 'id' not in taken]
             ifks = [c for c in a.table.fks()
-                    if c.ref is outer.table and c.name not in taken]
+                    if c.ref is self.fk_target(outer) and
+                    c.name not in taken]
             if fks and rng.random() < self.p['fk']:
                 x, y = rng.choice(fks).name, 'id'
             elif ifks and rng.random() < self.p['fk']:
@@ -3043,16 +3587,18 @@ class QueryGenerator:
         """
         Columns of the outer relation matching the column of relation a, the
         foreign keys referencing the same table (or the table of a, for its
-        id, the table of a DISTINCT subquery too), and the id of the table
-        referenced by col.
+        id, the table of a DISTINCT subquery too, or the table a VALUES list
+        or a CTE copies the columns of), and the id of the table referenced
+        by col.
         """
+        target = QueryGenerator.fk_target
         if col.kind == 'id':
-            table = getattr(a.table, 'base', a.table)
+            table = getattr(a.table, 'base', None) or target(a)
             return [c.name for c in outer.table.fks() if c.ref is table]
         if col.kind != 'fk':
             return []
         names = [c.name for c in outer.table.fks() if c.ref is col.ref]
-        if outer.table is col.ref:
+        if target(outer) is col.ref:
             names.append('id')
         return names
 
@@ -3261,14 +3807,20 @@ class QueryGenerator:
         if p['order_by']:
             sql += '\nORDER BY %s' % ', '.join(
                 str(i + 1) for i in range(min(2, len(targets))))
+        if self.ctes:
+            sql = 'WITH RECURSIVE %s\n%s' % (
+                ',\n'.join(c.sql for c in self.ctes), sql)
 
         # the features of the FROM clause and of the subqueries of sublinks
         blocks = [self.top] + self.blocks
         derived = [d for b in blocks for d in b.derived]
         values = [v for b in blocks for v in b.values]
         lateral = [r for r in rels if r.kind == 'lateral' or
-                   (r.kind == 'function' and r.flavor == 'lateral')]
-        tables = [r.table.num for r in rels if r.kind != 'function']
+                   (r.kind in ('function', 'values') and
+                    r.flavor == 'lateral')]
+        tables = [r.table.num for r in rels
+                  if r.kind not in ('function', 'values', 'cte')]
+        functions = [r for r in rels if r.kind == 'function']
         joins = self.joins + self.block_joins
         features = {
             'from_items': len(self.items),
@@ -3280,7 +3832,13 @@ class QueryGenerator:
             'cross_joins': sum(1 for j in joins if j.kind == 'cross'),
             'lateral': (len(lateral) + len(values) +
                         sum(1 for d in derived if d.lateral)),
-            'functions': sum(1 for r in rels if r.kind == 'function'),
+            'functions': len(functions),
+            'rows_from': sum(1 for r in functions
+                             if getattr(r.table, 'nfuncs', 1) > 1),
+            'ordinality': sum(1 for r in functions
+                              if getattr(r.table, 'ordinality', False)),
+            'values_lists': sum(1 for r in rels if r.kind == 'values'),
+            'recursive_ctes': len(self.ctes),
             'semi_joins': sum(1 for b in self.blocks
                               if not b.kind.startswith('not ')),
             'anti_joins': sum(1 for b in self.blocks
@@ -3370,8 +3928,11 @@ class QueryGenerator:
     def render_leaf(self, rel):
         t = rel.table
         a = rel.alias
-        if rel.kind == 'function':
-            return '%s AS %s(v)' % (rel.func, a)
+        if rel.kind in ('function', 'values'):
+            # the column definition list of jsonb_to_recordset() goes here
+            typ = ' int' if getattr(t, 'coldef', False) else ''
+            return '%s AS %s(%s)' % (rel.func, a, ', '.join(
+                c.name + typ for c in t.columns))
         if rel.distinct == 'distinct':
             return '(SELECT DISTINCT %s FROM %s AS %s) AS %s' % (
                 ', '.join('%s.%s' % (a, c.name) for c in t.columns), t.name,

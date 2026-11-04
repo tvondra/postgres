@@ -1153,6 +1153,29 @@ WHERE a *= ROW(1.0)::t_rec;
 ROLLBACK;
 
 --
+-- Check that pushing many quals down into a subquery's WHERE or HAVING clause
+-- doesn't produce a deeply nested AND tree, which could exceed the stack depth
+-- limit while planning the subquery
+--
+set max_stack_depth = '1MB';
+do $$
+declare
+  quals text;
+  cnt bigint;
+begin
+  select string_agg(format('ss.f1 <> %s', i), ' and ') into quals
+    from generate_series(1, 10000) i;
+  execute format('select count(*) from (select distinct a.f1 from int4_tbl a join int4_tbl b on a.f1 = b.f1) ss where %s', quals)
+    into cnt;
+  raise notice 'distinct: %', cnt;
+  execute format('select count(*) from (select a.f1 from int4_tbl a join int4_tbl b on a.f1 = b.f1 group by a.f1) ss where %s', quals)
+    into cnt;
+  raise notice 'group by: %', cnt;
+end
+$$;
+reset max_stack_depth;
+
+--
 -- Test that LIMIT can be pushed to SORT through a subquery that just projects
 -- columns.  We check for that having happened by looking to see if EXPLAIN
 -- ANALYZE shows that a top-N sort was used.  We must suppress or filter away

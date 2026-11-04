@@ -170,6 +170,7 @@ static void subquery_push_qual(Query *subquery,
 							   RangeTblEntry *rte, Index rti, Node *qual);
 static void recurse_push_qual(Node *setOp, Query *topquery,
 							  RangeTblEntry *rte, Index rti, Node *qual);
+static Node *append_and_qual(Node *quals, Node *qual);
 static void remove_unused_subquery_outputs(Query *subquery, RelOptInfo *rel,
 										   Bitmapset *extra_used_attrs);
 
@@ -4773,10 +4774,10 @@ subquery_push_qual(Query *subquery, RangeTblEntry *rte, Index rti, Node *qual)
 		 * qual really refers to the group-result rows).
 		 */
 		if (subquery->hasAggs || subquery->groupClause || subquery->groupingSets || subquery->havingQual)
-			subquery->havingQual = make_and_qual(subquery->havingQual, qual);
+			subquery->havingQual = append_and_qual(subquery->havingQual, qual);
 		else
 			subquery->jointree->quals =
-				make_and_qual(subquery->jointree->quals, qual);
+				append_and_qual(subquery->jointree->quals, qual);
 
 		/*
 		 * We need not change the subquery's hasAggs or hasSubLinks flags,
@@ -4814,6 +4815,37 @@ recurse_push_qual(Node *setOp, Query *topquery,
 		elog(ERROR, "unrecognized node type: %d",
 			 (int) nodeTag(setOp));
 	}
+}
+
+/*
+ * append_and_qual - AND a pushed-down qual into a subquery's WHERE or HAVING
+ *
+ * This is like make_and_qual(), except that if the existing qual is already
+ * an AND clause, we just add the new qual to its arguments.  A subquery can
+ * receive a large number of pushed-down quals, and nesting another AND for
+ * each of them would produce an expression tree as deep as the number of
+ * quals.  eval_const_expressions() would flatten that without recursing, but
+ * some processing happens before it (e.g. flatten_join_alias_vars()), and
+ * recursing through such a tree could exceed the stack depth limit.
+ *
+ * Note that this scribbles on the existing AND clause, which is OK because
+ * set_subquery_pathlist() works on a private copy of the subquery.
+ */
+static Node *
+append_and_qual(Node *quals, Node *qual)
+{
+	if (quals == NULL)
+		return qual;
+	if (qual == NULL)
+		return quals;
+	if (is_andclause(quals))
+	{
+		BoolExpr   *andclause = (BoolExpr *) quals;
+
+		andclause->args = lappend(andclause->args, qual);
+		return quals;
+	}
+	return (Node *) make_andclause(list_make2(quals, qual));
 }
 
 /*****************************************************************************

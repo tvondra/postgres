@@ -160,6 +160,10 @@ lindp_find_outer_join(PlannerInfo *root, int ojrelid)
 	return NULL;
 }
 
+static Bitmapset *lindp_outer_join_nodes(LinDPGraph *g,
+										 SpecialJoinInfo *sjinfo,
+										 bool *complete);
+
 /*
  * lindp_relids_to_nodes
  *		Map a set of relids to the set of nodes covering them.
@@ -195,20 +199,58 @@ lindp_relids_to_nodes(LinDPGraph *g, Relids relids, bool *complete)
 
 		sjinfo = lindp_find_outer_join(g->root, relid);
 		if (sjinfo != NULL)
-		{
-			Relids		inputs = bms_union(sjinfo->min_lefthand,
-										   sjinfo->min_righthand);
-
-			inputs = bms_add_members(inputs, sjinfo->commute_below_l);
 			result = bms_add_members(result,
-									 lindp_relids_to_nodes(g, inputs,
-														   complete));
-		}
+									 lindp_outer_join_nodes(g, sjinfo,
+															complete));
 		else if (complete != NULL)
 			*complete = false;
 	}
 
 	return result;
+}
+
+/*
+ * lindp_outer_join_nodes
+ *		Map an outer join that is not part of any node to the set of nodes
+ *		covering its inputs (see lindp_relids_to_nodes).
+ *
+ * The inputs of an outer join often include the relids of the outer joins
+ * below it (e.g. the min_lefthand of a full join is the whole left input),
+ * and those are mapped recursively.  Each outer join may be reached through
+ * several outer joins above it, so the number of recursive calls could grow
+ * exponentially with the depth of the nesting, and the relids of a single
+ * join clause above k nested outer joins could take up to 2^k calls.  So the
+ * nodes are computed only once per outer join, and remembered (with the
+ * completeness flag) in the graph.  The mapping of relids to nodes does not
+ * change once the graph is built, so the remembered nodes remain valid.
+ *
+ * The returned set must not be modified.
+ */
+static Bitmapset *
+lindp_outer_join_nodes(LinDPGraph *g, SpecialJoinInfo *sjinfo, bool *complete)
+{
+	LinDPOuterJoin *oj;
+
+	Assert(sjinfo->ojrelid > 0 && sjinfo->ojrelid < g->nrelids);
+	oj = &g->outer_joins[sjinfo->ojrelid];
+
+	if (!oj->done)
+	{
+		Relids		inputs = bms_union(sjinfo->min_lefthand,
+									   sjinfo->min_righthand);
+
+		inputs = bms_add_members(inputs, sjinfo->commute_below_l);
+
+		/* the inputs include only lower outer joins, so this terminates */
+		oj->complete = true;
+		oj->nodes = lindp_relids_to_nodes(g, inputs, &oj->complete);
+		oj->done = true;
+	}
+
+	if (!oj->complete && complete != NULL)
+		*complete = false;
+
+	return oj->nodes;
 }
 
 /*
@@ -1838,6 +1880,7 @@ lindp_build_graph(PlannerInfo *root, List *initial_rels)
 	g->nrelids = root->simple_rel_array_size;
 	g->relid_node = palloc_array(int, g->nrelids);
 	memset(g->relid_node, -1, sizeof(int) * g->nrelids);
+	g->outer_joins = palloc0_array(LinDPOuterJoin, g->nrelids);
 
 	foreach(lc, initial_rels)
 	{

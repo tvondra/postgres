@@ -93,6 +93,17 @@ typedef struct LinDPSpecialJoin
 } LinDPSpecialJoin;
 
 /*
+ * The nodes covering an outer join that is not part of any node, computed
+ * once per graph (see lindp_outer_join_nodes).
+ */
+typedef struct LinDPOuterJoin
+{
+	bool		done;			/* nodes and complete computed? */
+	bool		complete;		/* all inputs in this join search? */
+	Bitmapset  *nodes;			/* nodes covering the inputs */
+} LinDPOuterJoin;
+
+/*
  * The query (hyper)graph Q = (V, E).  The nodes are the initial_rels passed
  * to the join search hook.
  */
@@ -108,8 +119,9 @@ typedef struct LinDPGraph
 								 * LinDPSpecialJoin */
 	List	   *rigid;			/* min_righthand sets of special joins, and
 								 * eval_at sets of lateral placeholders */
-	int			nrelids;		/* size of relid_node */
+	int			nrelids;		/* size of the arrays indexed by relid */
 	int		   *relid_node;		/* relid -> node index, or -1 */
+	LinDPOuterJoin *outer_joins;	/* relid -> nodes of the outer join */
 } LinDPGraph;
 
 /*

@@ -140,28 +140,7 @@ lindp_uf_component(LinDPUnionFind *uf, Bitmapset *nodes)
 	return result;
 }
 
-/*
- * lindp_find_outer_join
- *		Find the special join with the given outer join relid.
- */
-static SpecialJoinInfo *
-lindp_find_outer_join(PlannerInfo *root, int ojrelid)
-{
-	ListCell   *lc;
-
-	foreach(lc, root->join_info_list)
-	{
-		SpecialJoinInfo *sjinfo = (SpecialJoinInfo *) lfirst(lc);
-
-		if (sjinfo->ojrelid == ojrelid)
-			return sjinfo;
-	}
-
-	return NULL;
-}
-
-static Bitmapset *lindp_outer_join_nodes(LinDPGraph *g,
-										 SpecialJoinInfo *sjinfo,
+static Bitmapset *lindp_outer_join_nodes(LinDPGraph *g, int ojrelid,
 										 bool *complete);
 
 /*
@@ -189,18 +168,15 @@ lindp_relids_to_nodes(LinDPGraph *g, Relids relids, bool *complete)
 
 	while ((relid = bms_next_member(relids, relid)) >= 0)
 	{
-		SpecialJoinInfo *sjinfo;
-
 		if (relid < g->nrelids && g->relid_node[relid] >= 0)
 		{
 			result = bms_add_member(result, g->relid_node[relid]);
 			continue;
 		}
 
-		sjinfo = lindp_find_outer_join(g->root, relid);
-		if (sjinfo != NULL)
+		if (relid < g->nrelids && g->outer_joins[relid].sjinfo != NULL)
 			result = bms_add_members(result,
-									 lindp_outer_join_nodes(g, sjinfo,
+									 lindp_outer_join_nodes(g, relid,
 															complete));
 		else if (complete != NULL)
 			*complete = false;
@@ -227,19 +203,20 @@ lindp_relids_to_nodes(LinDPGraph *g, Relids relids, bool *complete)
  * The returned set must not be modified.
  */
 static Bitmapset *
-lindp_outer_join_nodes(LinDPGraph *g, SpecialJoinInfo *sjinfo, bool *complete)
+lindp_outer_join_nodes(LinDPGraph *g, int ojrelid, bool *complete)
 {
 	LinDPOuterJoin *oj;
 
-	Assert(sjinfo->ojrelid > 0 && sjinfo->ojrelid < g->nrelids);
-	oj = &g->outer_joins[sjinfo->ojrelid];
+	Assert(ojrelid > 0 && ojrelid < g->nrelids);
+	oj = &g->outer_joins[ojrelid];
+	Assert(oj->sjinfo != NULL);
 
 	if (!oj->done)
 	{
-		Relids		inputs = bms_union(sjinfo->min_lefthand,
-									   sjinfo->min_righthand);
+		Relids		inputs = bms_union(oj->sjinfo->min_lefthand,
+									   oj->sjinfo->min_righthand);
 
-		inputs = bms_add_members(inputs, sjinfo->commute_below_l);
+		inputs = bms_add_members(inputs, oj->sjinfo->commute_below_l);
 
 		/* the inputs include only lower outer joins, so this terminates */
 		oj->complete = true;
@@ -1881,6 +1858,19 @@ lindp_build_graph(PlannerInfo *root, List *initial_rels)
 	g->relid_node = palloc_array(int, g->nrelids);
 	memset(g->relid_node, -1, sizeof(int) * g->nrelids);
 	g->outer_joins = palloc0_array(LinDPOuterJoin, g->nrelids);
+
+	/* look up outer joins by relid (semijoins have no relid) */
+	foreach(lc, root->join_info_list)
+	{
+		SpecialJoinInfo *sjinfo = (SpecialJoinInfo *) lfirst(lc);
+
+		if (sjinfo->ojrelid == 0)
+			continue;
+
+		Assert(sjinfo->ojrelid < g->nrelids);
+		Assert(g->outer_joins[sjinfo->ojrelid].sjinfo == NULL);
+		g->outer_joins[sjinfo->ojrelid].sjinfo = sjinfo;
+	}
 
 	foreach(lc, initial_rels)
 	{

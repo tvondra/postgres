@@ -123,6 +123,8 @@ typedef struct LinDPGraph
 	int			nrelids;		/* size of the arrays indexed by relid */
 	int		   *relid_node;		/* relid -> node index, or -1 */
 	LinDPOuterJoin *outer_joins;	/* relid -> outer join, and its nodes */
+	Bitmapset **lateral_refs;	/* node index -> nodes referenced laterally
+								 * (NULL without lateral references) */
 } LinDPGraph;
 
 /*

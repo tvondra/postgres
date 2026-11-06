@@ -284,27 +284,31 @@ lindp_compare_set_size(const ListCell *a, const ListCell *b)
  *		Nodes referenced laterally by the node, except for references that
  *		are satisfied by performing a special join (with the node in the
  *		right-hand side) as a nestloop.
+ *
+ * The result may be the set in g->lateral_refs, so it must not be modified.
  */
 static Bitmapset *
 lindp_lateral_refs(LinDPGraph *g, int i)
 {
-	RelOptInfo *rel = g->rels[i];
 	Bitmapset  *refs;
 	ListCell   *lc;
 
-	if (!g->root->hasLateralRTEs || bms_is_empty(rel->lateral_relids))
+	if (!g->root->hasLateralRTEs || g->lateral_refs[i] == NULL)
 		return NULL;
 
-	/* references to rels outside this join search are ignored */
-	refs = lindp_relids_to_nodes(g, rel->lateral_relids, NULL);
-	refs = bms_del_member(refs, i);
+	refs = g->lateral_refs[i];
 
 	foreach(lc, g->special)
 	{
 		LinDPSpecialJoin *sj = (LinDPSpecialJoin *) lfirst(lc);
 
-		if (!sj->lateral && bms_is_member(i, sj->rhs))
+		if (!sj->lateral && bms_is_member(i, sj->rhs) &&
+			bms_overlap(refs, sj->lhs))
+		{
+			if (refs == g->lateral_refs[i])
+				refs = bms_copy(refs);
 			refs = bms_del_members(refs, sj->lhs);
+		}
 	}
 
 	return refs;
@@ -897,7 +901,7 @@ lindp_collect_lateral_joins(LinDPGraph *g)
 
 	for (int i = 0; i < g->nnodes; i++)
 	{
-		Bitmapset  *refs = lindp_lateral_refs(g, i);
+		Bitmapset  *refs = bms_copy(lindp_lateral_refs(g, i));
 		Bitmapset  *unit;
 		ListCell   *lc;
 
@@ -1554,16 +1558,9 @@ lindp_add_lateral_edges(LinDPGraph *g)
 
 	for (int i = 0; i < g->nnodes; i++)
 	{
-		RelOptInfo *rel = g->rels[i];
-		Bitmapset  *refs;
+		Bitmapset  *refs = g->lateral_refs[i];
 		int			idx PG_USED_FOR_ASSERTS_ONLY;
 
-		if (bms_is_empty(rel->lateral_relids))
-			continue;
-
-		/* references to rels outside this join search are ignored */
-		refs = lindp_relids_to_nodes(g, rel->lateral_relids, NULL);
-		refs = bms_del_member(refs, i);
 		if (bms_is_empty(refs))
 			continue;
 
@@ -1900,6 +1897,24 @@ lindp_build_graph(PlannerInfo *root, List *initial_rels)
 		{
 			Assert(relid < g->nrelids);
 			g->relid_node[relid] = i;
+		}
+	}
+
+	/*
+	 * Map the lateral references of each node to nodes only once, as that's
+	 * needed repeatedly while collecting the special joins.  References to
+	 * rels outside this join search are ignored.
+	 */
+	if (root->hasLateralRTEs)
+	{
+		g->lateral_refs = palloc0_array(Bitmapset *, n);
+
+		for (int i = 0; i < n; i++)
+		{
+			Bitmapset  *refs;
+
+			refs = lindp_relids_to_nodes(g, g->rels[i]->lateral_relids, NULL);
+			g->lateral_refs[i] = bms_del_member(refs, i);
 		}
 	}
 

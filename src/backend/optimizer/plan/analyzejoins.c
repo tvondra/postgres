@@ -28,6 +28,7 @@
 #include "postgres.h"
 
 #include "catalog/pg_class.h"
+#include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
@@ -1734,6 +1735,13 @@ remove_self_joins_one_group(PlannerInfo *root, Relids relids)
 			bool		jinfo_check = true;
 			PlanRowMark *kmark = NULL;
 			PlanRowMark *rmark = NULL;
+
+			/*
+			 * Check for query cancel.  A large group has many pairs to check,
+			 * and each removal has to rewrite the whole query, so this can
+			 * take a long time.
+			 */
+			CHECK_FOR_INTERRUPTS();
 
 			/* A sanity check: the relations have the same Oid. */
 			Assert(root->simple_rte_array[k]->relid ==

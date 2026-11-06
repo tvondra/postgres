@@ -444,6 +444,7 @@ ikkbz_linearize(IkkbzNode *node)
 	ListCell   *lc;
 
 	check_stack_depth();
+	CHECK_FOR_INTERRUPTS();
 
 	foreach(lc, node->children)
 	{
@@ -725,6 +726,7 @@ ikkbz_precedence(IkkbzContext *ctx, Bitmapset *I, Bitmapset *G, Bitmapset *X,
 	ListCell   *lc;
 
 	check_stack_depth();
+	CHECK_FOR_INTERRUPTS();
 
 	/* Pv = IKKBZ-solve-group((V − (G ∪ X), E), I, G, X ∪ I) */
 	Pv = ikkbz_solve_group(ctx, I, G, bms_union(X, I));
@@ -1359,6 +1361,7 @@ static void
 ikkbz_do_rotations(IkkbzTree *tree, int r, int e, int *chain, int len)
 {
 	check_stack_depth();
+	CHECK_FOR_INTERRUPTS();
 
 	for (int i = 0; i < tree->nadj[r]; i++)
 	{

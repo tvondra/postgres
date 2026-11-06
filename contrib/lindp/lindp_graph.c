@@ -165,6 +165,7 @@ lindp_relids_to_nodes(LinDPGraph *g, Relids relids, bool *complete)
 	int			relid = -1;
 
 	check_stack_depth();
+	CHECK_FOR_INTERRUPTS();
 
 	while ((relid = bms_next_member(relids, relid)) >= 0)
 	{
@@ -402,6 +403,8 @@ lindp_joined_after(LinDPGraph *g, List *all, int node, Bitmapset *set)
 	{
 		ListCell   *lc;
 		int			i = -1;
+
+		CHECK_FOR_INTERRUPTS();
 
 		changed = false;
 
@@ -685,6 +688,8 @@ lindp_collect_special_joins(LinDPGraph *g)
 			ListCell   *lc2;
 			int			i;
 
+			CHECK_FOR_INTERRUPTS();
+
 			/* nodes that have to be joined before the set */
 			before = bms_add_members(lindp_lateral_refs_set(g, sj->lhs),
 									 sj->lhs);
@@ -764,6 +769,8 @@ lindp_collect_special_joins(LinDPGraph *g)
 		{
 			LinDPSpecialJoin *sj = (LinDPSpecialJoin *) lfirst(lc);
 			ListCell   *lc2;
+
+			CHECK_FOR_INTERRUPTS();
 
 			foreach(lc2, g->special)
 			{
@@ -1383,6 +1390,8 @@ static bool
 lindp_close_sides(LinDPGraph *g, LinDPEdgeKind kind,
 				  Bitmapset **left, Bitmapset **right)
 {
+	CHECK_FOR_INTERRUPTS();
+
 	*left = bms_copy(*left);
 	*right = bms_copy(*right);
 
@@ -1670,6 +1679,8 @@ lindp_add_pair_edges(LinDPGraph *g)
 	{
 		RelOptInfo *rel1 = g->rels[i];
 
+		CHECK_FOR_INTERRUPTS();
+
 		for (int j = i + 1; j < g->nnodes; j++)
 		{
 			RelOptInfo *rel2 = g->rels[j];
@@ -1707,6 +1718,8 @@ lindp_compute_selectivities(LinDPGraph *g)
 	{
 		LinDPEdge  *edge = (LinDPEdge *) lfirst(lc);
 		SpecialJoinInfo sjinfo;
+
+		CHECK_FOR_INTERRUPTS();
 
 		if (edge->clauses == NIL)
 		{
@@ -1789,6 +1802,8 @@ lindp_add_crossproduct_edges(LinDPGraph *g)
 	for (int v = 0; v < n; v++)
 	{
 		int			nneighbors = 0;
+
+		CHECK_FOR_INTERRUPTS();
 
 		/* nodes connected to v by inner join edges */
 		for (int u = 0; u < n; u++)
@@ -2139,6 +2154,8 @@ lindp_compute_mst(LinDPGraph *g)
 			LinDPEdge  *edge = lindp_get_edge(g, order[pos].index);
 			int			cu,
 						cw;
+
+			CHECK_FOR_INTERRUPTS();
 
 			if (edge->in_mst)
 			{

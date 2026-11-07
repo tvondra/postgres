@@ -1770,6 +1770,17 @@ generate_join_implied_equalities_normal(PlannerInfo *root,
 	 * these are (a) cheapest to compute at runtime and (b) most likely to
 	 * have useful statistics. Also, prefer operators that are also
 	 * hashjoinable.
+	 *
+	 * Selecting the operator and checking whether it's hashjoinable takes
+	 * several syscache lookups.  We may have to consider every pair of outer
+	 * and inner members (unless some pair gets the highest possible score),
+	 * and we can get here many times for the same EC when building
+	 * parameterized join paths, so with many members the lookups can take a
+	 * large part of the planning time.  But the members of an EC usually all
+	 * have the same datatype, so remember the result for the previous pair,
+	 * and look up the operator again only if the datatypes differ.  Whether
+	 * the operator is hashjoinable may also depend on the type of the outer
+	 * expression, so compare that too.
 	 */
 	if (outer_members && inner_members)
 	{
@@ -1777,23 +1788,37 @@ generate_join_implied_equalities_normal(PlannerInfo *root,
 		EquivalenceMember *best_inner_em = NULL;
 		Oid			best_eq_op = InvalidOid;
 		int			best_score = -1;
+		Oid			lefttype = InvalidOid;
+		Oid			righttype = InvalidOid;
+		Oid			inputtype = InvalidOid;
+		Oid			eq_op = InvalidOid;
+		bool		hashable = false;
 		RestrictInfo *rinfo;
 		ListCell   *lc1;
 
 		foreach(lc1, outer_members)
 		{
 			EquivalenceMember *outer_em = (EquivalenceMember *) lfirst(lc1);
+			Oid			outer_type = exprType((Node *) outer_em->em_expr);
 			ListCell   *lc2;
 
 			foreach(lc2, inner_members)
 			{
 				EquivalenceMember *inner_em = (EquivalenceMember *) lfirst(lc2);
-				Oid			eq_op;
 				int			score;
 
-				eq_op = select_equality_operator(ec,
-												 outer_em->em_datatype,
-												 inner_em->em_datatype);
+				/* reuse the result for the previous pair, if possible */
+				if (outer_em->em_datatype != lefttype ||
+					inner_em->em_datatype != righttype ||
+					outer_type != inputtype)
+				{
+					lefttype = outer_em->em_datatype;
+					righttype = inner_em->em_datatype;
+					inputtype = outer_type;
+					eq_op = select_equality_operator(ec, lefttype, righttype);
+					hashable = OidIsValid(eq_op) &&
+						op_hashjoinable(eq_op, inputtype);
+				}
 				if (!OidIsValid(eq_op))
 					continue;
 				score = 0;
@@ -1805,8 +1830,7 @@ generate_join_implied_equalities_normal(PlannerInfo *root,
 					(IsA(inner_em->em_expr, RelabelType) &&
 					 IsA(((RelabelType *) inner_em->em_expr)->arg, Var)))
 					score++;
-				if (op_hashjoinable(eq_op,
-									exprType((Node *) outer_em->em_expr)))
+				if (hashable)
 					score++;
 				if (score > best_score)
 				{

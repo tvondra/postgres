@@ -548,14 +548,15 @@ file, in the order of execution: the statements creating the schema (or, if
 the schema exists already, the generated statements as comments), loading
 lindp and the settings, and for each query the statements setting
 lindp.enabled (and geqo, with --geqo) and the EXPLAIN statements (including
-those of --verify).  Each statement is preceded by a comment with the time
-and the PID of the backend, and followed by comments with the result (ok, or
-the SQLSTATE of the error, and the duration) and the messages from the server
-(e.g. the errors, and the LinDP++ LOG and DEBUG1 messages), but not the
-EXPLAIN output.  The progress messages (even with -q), the reconnections and
-the summary are in comments too.  So the log is an SQL script that psql can
-replay, except for the termination of backends that did not respond (which is
-commented out).
+those of --verify).  When --timeout is not 0, statement_timeout is disabled
+around the SETs that select the planner and restored before each EXPLAIN.
+Each statement is preceded by a comment with the time and the PID of the
+backend, and followed by comments with the result (ok, or the SQLSTATE of the
+error, and the duration) and the messages from the server (e.g. the errors,
+and the LinDP++ LOG and DEBUG1 messages), but not the EXPLAIN output.  The
+progress messages (even with -q), the reconnections and the summary are in
+comments too.  So the log is an SQL script that psql can replay, except for
+the termination of backends that did not respond (which is commented out).
 
 Failures do not stop the benchmark.  When LinDP++ fails, it reports a LOG
 message, and then fails an assertion (in assert-enabled builds, which crashes
@@ -564,6 +565,18 @@ server to restart (it needs restart_after_crash = on), reconnects, and records
 the LOG message as the error.  When the server does not respond in twice the
 timeout (plus 30 seconds), the query is recorded as a hang, and the backend is
 terminated (it terminates only once it checks for interrupts).
+
+There is no global timeout, and a statement_timeout does not stop the run.  A
+query that finishes just under statement_timeout can still leave the timeout
+indicator set: the timeout fires after the last interrupt check, so the query
+itself succeeds, and finishing it does not clear the indicator (the timeout is
+no longer active).  The server then cancels the next command, without running
+it, with "canceling statement due to statement timeout".  The command after an
+EXPLAIN is always a SET, and a SET cancelled this way is run again:
+statement_timeout is disabled before the SETs selecting the planner and
+restored right before the EXPLAIN (so that it limits only the planning), and
+with --drop it is disabled before dropping the schemas.  A run stops early
+only when a worker fails (see Workers) or on Ctrl-C.
 
 With --generate-reproducers, a standalone SQL script reproducing the failure
 is written for each query that failed: with an error (e.g. when the planner

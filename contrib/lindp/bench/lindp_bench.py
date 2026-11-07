@@ -4065,6 +4065,12 @@ RECONNECT_TIMEOUT = 300
 # the server restarted after a crash (e.g. of the backend of another worker).
 ATTEMPTS = 10
 
+# Retries of a statement_timeout (sqlstate 57014) on a setup statement.
+# The first failure is usually a timeout left over from the previous
+# statement, and the retry succeeds; see run_setup.  Further failures mean
+# the server did not run even the setup statement within statement_timeout.
+SETUP_ATTEMPTS = 3
+
 # how often the workers check whether to stop, while waiting for the server
 STOP_POLL = 0.1
 
@@ -4552,18 +4558,77 @@ def restore_session(session, status):
         session.recover()
 
 
+def planning_setup(session, setup):
+    """
+    Setup statements for one EXPLAIN.  statement_timeout is disabled around
+    them and restored before the EXPLAIN, so the timeout applies to planning
+    and not to the SETs (see run_setup).  With --timeout 0 it is already off.
+    """
+    if session.args.timeout <= 0:
+        return list(setup)
+    return (['SET statement_timeout = 0'] + list(setup) +
+            ["SET statement_timeout = '%ds'" % session.args.timeout])
+
+
+def run_setup(session, sql, watchdog):
+    """
+    Run one setup statement (SET lindp.enabled, SET geqo, ...), returning
+    (status, Result or error message), with the status "ok" or "timeout".
+
+    A statement_timeout here is not a failure of the worker.  When a query
+    finishes just under statement_timeout, the timeout can fire after the
+    last interrupt check.  It is no longer active then, so finishing the
+    query does not clear the timeout indicator, and the server cancels the
+    next statement (this SET) with sqlstate 57014 ("canceling statement
+    due to statement timeout").  Error recovery clears the indicator, so
+    retrying the SET succeeds.  If it still times out, the status is
+    "timeout" (the query is recorded as a timeout, and the run continues).
+    Other errors are fatal.
+
+    A lost connection (ConnectionLost) and a hang (Hang) are raised, as by
+    check.  The caller has to run all its setup statements again after
+    reconnecting, as the new session has the original settings.
+    """
+    for attempt in range(1, SETUP_ATTEMPTS + 1):
+        r = session.execute(sql, watchdog)
+        if r.ok:
+            return 'ok', r
+        if r.sqlstate != '57014':
+            raise Fatal('statement failed (%s): %s\n%s'
+                        % (r.sqlstate, r.error, sql))
+        if attempt < SETUP_ATTEMPTS:
+            session.note('statement timeout on setup, retrying: %s'
+                         % one_line(sql))
+    return 'timeout', one_line('%s: %s' % (r.sqlstate, r.error))
+
+
 def run_explain(session, setup, sql, watchdog):
     """
     Run the setup statements, and then the EXPLAIN planning a query (by
     run_statement, the caller has to restore the session after a crash or a
     hang).  When the backend is terminated because of a crash of another
     server process, the query did not fail, so reconnect and plan it again
-    (at most ATTEMPTS times, then it's a crash).
+    (at most ATTEMPTS times, then it's a crash).  A statement_timeout on a
+    setup statement is retried and does not fail the worker (run_setup).
+    When the connection is lost during the setup, reconnect and run all the
+    setup statements again, as the new session has the original settings
+    (e.g. lindp.enabled = off), at most ATTEMPTS times (then the worker
+    fails).
     """
     attempt = 1
+    lost = 1
     while True:
-        for s in setup:
-            session.check_reconnect(s, watchdog)
+        try:
+            for s in planning_setup(session, setup):
+                status, r = run_setup(session, s, watchdog)
+                if status != 'ok':
+                    return status, r
+        except ConnectionLost:
+            if lost == ATTEMPTS:
+                raise
+            lost += 1
+            session.reconnect()
+            continue
         status, r = run_statement(session, sql, watchdog)
         if status != 'terminated':
             return status, r
@@ -4636,17 +4701,27 @@ def verify_query(session, query, watchdog):
     if status in ('crash', 'hang'):
         restore_session(session, status)
         return status               # reconnected, with the original settings
-    session.check_reconnect('SET client_min_messages = %s'
-                            % session.min_messages, watchdog)
     if status != 'ok':
-        return status
-    sizes = []
-    for line in r.messages.splitlines():
-        m = re.search(r'LinDP\+\+ linearization 0 \(start \d+, cost [^)]*\):'
-                      r'([\d ]*)$', line)
-        if m:
-            sizes.append(str(len(m.group(1).split())))
-    return '+'.join(sizes) or '0'
+        problems = status
+    else:
+        sizes = []
+        for line in r.messages.splitlines():
+            m = re.search(r'LinDP\+\+ linearization 0 \(start \d+, cost '
+                          r'[^)]*\):([\d ]*)$', line)
+            if m:
+                sizes.append(str(len(m.group(1).split())))
+        problems = '+'.join(sizes) or '0'
+    # restore client_min_messages, by run_setup (a statement_timeout left
+    # over by the EXPLAIN cancels the SET), or by reconnecting (the new
+    # session has the original settings)
+    try:
+        restored, _ = run_setup(session, 'SET client_min_messages = %s'
+                                % session.min_messages, watchdog)
+    except ConnectionLost:
+        restored = 'crash'
+    if restored != 'ok':
+        session.reconnect()
+    return problems
 
 
 def fmt(value, decimals=2):
@@ -5198,6 +5273,12 @@ def run(args, schemas):
     if failure is None and args.drop:
         for s, ws in zip(sessions, schemas):
             try:
+                # by run_setup, as a statement_timeout left over by the last
+                # EXPLAIN of the worker cancels the next statement
+                status, error = run_setup(s, 'SET statement_timeout = 0',
+                                          None)
+                if status != 'ok':
+                    raise Fatal(error)
                 s.check('DROP SCHEMA %s CASCADE' % ws.schema.name)
                 progress(s, 'dropped schema %s' % ws.schema.name)
             except (ConnectionLost, Hang, Fatal) as e:

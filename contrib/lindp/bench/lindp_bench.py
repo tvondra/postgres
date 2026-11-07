@@ -4465,7 +4465,8 @@ def session_settings(args, schema):
     (when enabled).  Self-join elimination is disabled, so that all the
     relations of queries with self-joins remain in the join problem.  The
     LinDP++ failures are reported as LOG messages, which are sent to the
-    client too.  lindp.seeds is set only with --seeds.
+    client too.  lindp.seeds is set only with --seeds, and lindp.idp and
+    lindp.max_relations only with --idp.
     """
     limit = max(args.relations, 8)
     stmts = [
@@ -4482,6 +4483,9 @@ def session_settings(args, schema):
         stmts.append('SET geqo_threshold = 2')
     if args.seeds is not None:
         stmts.append('SET lindp.seeds = %d' % args.seeds)
+    if args.idp is not None:
+        stmts += ['SET lindp.idp = on',
+                  'SET lindp.max_relations = %d' % args.idp]
     for name, value in args.set:
         stmts.append("SELECT set_config('%s', '%s', false)"
                      % (name, value.replace("'", "''")))
@@ -4689,10 +4693,50 @@ def skipped_plan():
             'error': ''}
 
 
+def join_problems(messages):
+    """
+    Sizes of the join problems planned by LinDP++ (e.g. "2+12"), from the
+    DEBUG1 messages listing the linearizations (each join problem lists
+    linearization 0).
+
+    The iterative DP (see --idp) lists linearization 0 of each subtree
+    LinDP++ replans, followed by a GOO-DP message with the number of
+    relations of the subtree (a subtree replanned before counts as one) and
+    the remaining budget, reduced by the square of that number.  So the
+    subtrees of a join problem are those reducing the budget left by the
+    previous one (the first one starts from the whole budget, more than any
+    join problem leaves).  The subtrees are replanned until the whole join
+    tree is, so the join problem has 1 + the sum of (relations - 1)
+    relations, unless the budget runs out first (the size is unknown, "?").
+    """
+    problems = []       # sizes, or [size, remaining budget] (iterative DP)
+    for line in messages.splitlines():
+        m = re.search(r'LinDP\+\+ linearization 0 \(start \d+, cost '
+                      r'[^)]*\):([\d ]*)$', line)
+        if m:
+            problems.append(len(m.group(1).split()))
+            continue
+        m = re.search(r'LinDP\+\+ GOO-DP: optimized subtree \d+ of (\d+) '
+                      r'relations, .* remaining budget (-?\d+)$', line)
+        if m is None:
+            continue
+        size, remaining = int(m.group(1)), int(m.group(2))
+        if problems and isinstance(problems[-1], int):
+            problems.pop()          # the subtree, not a join problem
+        last = problems[-1] if problems else None
+        if not isinstance(last, list) or last[1] - size * size != remaining:
+            last = [1, None]
+            problems.append(last)
+        last[0] += size - 1
+        last[1] = remaining
+    return '+'.join(str(p) if isinstance(p, int) else
+                    str(p[0]) if p[1] > 0 else '?'
+                    for p in problems) or '0'
+
+
 def verify_query(session, query, watchdog):
     """
-    Sizes of the join problems planned by LinDP++, from the DEBUG1 messages
-    listing the linearizations (each join problem lists linearization 0).
+    Sizes of the join problems planned by LinDP++ (see join_problems).
     """
     setup = planner_sql(session.args, 'lindp') + \
         ['SET client_min_messages = debug1']
@@ -4701,16 +4745,7 @@ def verify_query(session, query, watchdog):
     if status in ('crash', 'hang'):
         restore_session(session, status)
         return status               # reconnected, with the original settings
-    if status != 'ok':
-        problems = status
-    else:
-        sizes = []
-        for line in r.messages.splitlines():
-            m = re.search(r'LinDP\+\+ linearization 0 \(start \d+, cost '
-                          r'[^)]*\):([\d ]*)$', line)
-            if m:
-                sizes.append(str(len(m.group(1).split())))
-        problems = '+'.join(sizes) or '0'
+    problems = status if status != 'ok' else join_problems(r.messages)
     # restore client_min_messages, by run_setup (a statement_timeout left
     # over by the EXPLAIN cancels the SET), or by reconnecting (the new
     # session has the original settings)
@@ -5421,6 +5456,10 @@ def parse_args(argv):
                    help='set lindp.seeds, the number of linearizations '
                    'LinDP++ builds plans for, 0 for all (default: left '
                    'unchanged)')
+    g.add_argument('--idp', type=int_arg(2), metavar='N',
+                   help='set lindp.idp = on and lindp.max_relations = N, to '
+                   'plan the join problems of more than N relations by the '
+                   'iterative DP (default: left unchanged)')
     g.add_argument('--set', type=setting_arg, action='append', default=[],
                    metavar='NAME=VALUE',
                    help='set a configuration parameter (after the benchmark '

@@ -95,6 +95,9 @@ Options:
                 disables the timeout
     --seeds N   set lindp.seeds, the number of linearizations LinDP++ builds
                 plans for, 0 for all (by default, lindp.seeds is not set)
+    --idp N     set lindp.idp = on and lindp.max_relations = N, to plan the
+                join problems of more than N relations by the iterative DP (by
+                default, lindp.idp and lindp.max_relations are not set)
     --set NAME=VALUE
                 set a configuration parameter (after the benchmark settings,
                 using set_config), may be repeated
@@ -417,13 +420,14 @@ The benchmark sets
   - statement_timeout (--timeout)
   - client_min_messages = log, to get the LinDP++ failure messages
   - lindp.seeds, only with --seeds
+  - lindp.idp = on and lindp.max_relations, only with --idp
 
-The other lindp settings (and lindp.seeds without --seeds) are left at their
-defaults (e.g. lindp.max_relations, above which LinDP++ uses iterative DP),
-and can be changed using --set (e.g. --set lindp.max_relations=3, to plan
-most join problems by the iterative DP).  The lindp library is loaded by
-LOAD, unless it's already loaded (LOAD requires superuser privileges, unless
-the library is preloaded).
+The other lindp settings (and lindp.seeds, lindp.idp and lindp.max_relations
+without --seeds and --idp) are left at their defaults, and can be changed
+using --set (e.g. --set lindp.idp_budget=100000, a larger budget for the
+iterative DP, see below).  The lindp library is loaded by LOAD, unless it's
+already loaded (LOAD requires superuser privileges, unless the library is
+preloaded).
 
 Each query is planned by EXPLAIN (FORMAT JSON, SUMMARY ON) twice, with
 lindp.enabled off (the standard join search) and on (LinDP++), in alternating
@@ -439,6 +443,16 @@ the standard_* columns are the results of GEQO.  GEQO is deterministic, its
 random choices depend on geqo_seed (which can be changed using --set, like
 the other GEQO parameters).
 
+With --idp N, the join problems of more than N relations are planned by the
+iterative DP (GOO-DP): GOO builds a join tree greedily, and LinDP++ then
+replans its largest subtrees of up to N relations (a subtree replanned
+before counts as one relation), the most expensive first, until it replans
+the whole tree, or lindp.idp_budget runs out (each subtree uses up the
+square of its number of relations).  The smaller join problems are planned
+by LinDP++ as usual, and the standard join search (or GEQO) is not affected.
+Without --idp, the iterative DP is used above the default lindp.max_relations
+(unless lindp.idp is off).
+
 With --verify, the queries planned successfully by LinDP++ are planned once
 more with client_min_messages = debug1, and the join_problems column lists
 the sizes of the join problems planned by LinDP++, in the order of planning
@@ -449,7 +463,11 @@ the other nine relations, "4+9" for a LATERAL derived table of four
 relations not pulled up, and a problem of the derived table and the other
 eight relations, or "2+3+12" for a recursive CTE with a non-recursive term
 joining two tables and a recursive term joining the WorkTable Scan and two
-tables, and a problem of 12 relations, one of them the CTE Scan).
+tables, and a problem of 12 relations, one of them the CTE Scan).  A join
+problem planned by the iterative DP is listed with the size computed from
+the subtrees replanned by LinDP++ (which are not listed themselves), or as
+"?" when lindp.idp_budget runs out before the whole join tree is replanned
+(and with lindp.idp_budget = 0, it's not listed at all).
 
 
 Results
@@ -585,12 +603,12 @@ written into the current directory, named TIMESTAMP-SEQ.sql, with the start
 of the run (seconds since the epoch) and a sequential number (existing files
 are skipped), and are listed in the progress messages and in the summary.
 Each script drops and creates the schema (as in the --sql script), loads
-lindp, sets the benchmark settings (including --seeds, --geqo and --set), and
-plans the query by the same EXPLAIN with each planner that failed (the comment
-before the EXPLAIN has the error).  The data and the statistics are the same
-as in the benchmark (see Schema and data), but the server configuration is
-not included.  The script is written before reconnecting after a crash, so
-it's not lost when the server does not restart.
+lindp, sets the benchmark settings (including --seeds, --idp, --geqo and
+--set), and plans the query by the same EXPLAIN with each planner that failed
+(the comment before the EXPLAIN has the error).  The data and the statistics
+are the same as in the benchmark (see Schema and data), but the server
+configuration is not included.  The script is written before reconnecting
+after a crash, so it's not lost when the server does not restart.
 
 With --timeout-reproducers (which implies --generate-reproducers), the
 scripts are written for the queries that time out too.  The scripts set the

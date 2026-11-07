@@ -4440,8 +4440,8 @@ class Session:
 
 PLANNERS = ('standard', 'lindp')
 
-# failures of the planners reproduced with --generate-reproducers (not
-# timeouts)
+# failures of the planners reproduced with --generate-reproducers (the
+# timeouts only with --timeout-reproducers)
 REPRODUCED = ('error', 'crash', 'hang')
 
 # serializes the outputs of the workers (with --workers): the rows of the CSV
@@ -4898,14 +4898,18 @@ def write_sql_query(out, args, query, schema):
 class Reproducers:
     """
     Standalone SQL scripts reproducing the failed queries (with
-    --generate-reproducers), in the current directory.  The scripts are
-    named TIMESTAMP-SEQ.sql, with the start of the run (seconds since the
-    epoch) and a sequential number, skipping existing files.
+    --generate-reproducers, and with --timeout-reproducers the queries that
+    timed out too), in the current directory.  The scripts are named
+    TIMESTAMP-SEQ.sql, with the start of the run (seconds since the epoch)
+    and a sequential number, skipping existing files.
     """
 
     def __init__(self, args, schemas):
         self.args = args
         self.schemas = schemas      # WorkerSchema of each worker
+        self.statuses = REPRODUCED  # statuses of the planners reproduced
+        if args.timeout_reproducers:
+            self.statuses += ('timeout',)
         self.timestamp = int(time.time())
         self.seq = 0
         self.files = []             # names of the scripts written
@@ -5003,7 +5007,7 @@ def run_queries(args, session, schema, writer, output, sqlfile, summary,
             res[planner] = plan_query(session, query, planner, watchdog)
             # before reconnecting (in case the server does not restart)
             if (reproducers is not None
-                    and res[planner]['status'] in REPRODUCED):
+                    and res[planner]['status'] in reproducers.statuses):
                 reproducer = reproducers.add(query, planner, res[planner])
             restore_session(session, res[planner]['status'])
         std, lin = res['standard'], res['lindp']
@@ -5280,6 +5284,9 @@ def parse_args(argv):
                    help='write a standalone SQL script reproducing each '
                    'failed query (error, crash or hang) into '
                    'TIMESTAMP-SEQ.sql in the current directory')
+    g.add_argument('--timeout-reproducers', action='store_true',
+                   help='write the reproducers for the queries that time out '
+                   'too (implies --generate-reproducers)')
     g.add_argument('--dry-run', action='store_true',
                    help='only write the SQL script (to the --sql file or '
                    'stdout), without connecting to the database')
@@ -5368,7 +5375,12 @@ def parse_args(argv):
             p.error('--log cannot be used with --dry-run (use --sql)')
         if args.generate_reproducers:
             p.error('--generate-reproducers cannot be used with --dry-run')
+        if args.timeout_reproducers:
+            p.error('--timeout-reproducers cannot be used with --dry-run')
         return args
+
+    if args.timeout_reproducers:
+        args.generate_reproducers = True
 
     if args.output is None:
         args.output = 'lindp_bench_%d_%d_%d.csv' % (args.seed, args.relations,

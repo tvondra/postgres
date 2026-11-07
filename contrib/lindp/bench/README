@@ -50,6 +50,9 @@ Options:
                 write a standalone SQL script reproducing each failed query
                 (error, crash or hang) into TIMESTAMP-SEQ.sql, in the current
                 directory
+    --timeout-reproducers
+                write the reproducers for the queries that time out too
+                (implies --generate-reproducers)
     --dry-run   only write the SQL script (into the --sql file, or stdout),
                 without connecting to the database
     --no-full-joins
@@ -575,6 +578,13 @@ before the EXPLAIN has the error).  The data and the statistics are the same
 as in the benchmark (see Schema and data), but the server configuration is
 not included.  The script is written before reconnecting after a crash, so
 it's not lost when the server does not restart.
+
+With --timeout-reproducers (which implies --generate-reproducers), the
+scripts are written for the queries that time out too.  The scripts set the
+statement_timeout of the benchmark (--timeout), so they reproduce the
+timeout.  Remove the setting from the script to find out how long the
+planning takes (or whether it fails in some other way, e.g. by running out of
+memory).
 
 The standard join search with geqo = off needs a lot of time and memory for
 large join problems (especially with cartesian products), so the timeout and

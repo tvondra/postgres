@@ -1125,17 +1125,24 @@ try_nestloop_path(PlannerInfo *root,
 						  workspace.startup_cost, workspace.total_cost,
 						  pathkeys, required_outer))
 	{
-		add_path(joinrel, (Path *)
-				 create_nestloop_path(root,
-									  joinrel,
-									  jointype,
-									  &workspace,
-									  extra,
-									  outer_path,
-									  inner_path,
-									  extra->restrictlist,
-									  pathkeys,
-									  required_outer));
+		Path	   *path;
+
+		path = (Path *) create_nestloop_path(root,
+											 joinrel,
+											 jointype,
+											 &workspace,
+											 extra,
+											 outer_path,
+											 inner_path,
+											 extra->restrictlist,
+											 pathkeys,
+											 required_outer);
+
+		/* Waste no memory if the path uses an existing ParamPathInfo */
+		if (PATH_REQ_OUTER(path) != required_outer)
+			bms_free(required_outer);
+
+		add_path(joinrel, path);
 	}
 	else
 	{
@@ -1320,21 +1327,28 @@ try_mergejoin_path(PlannerInfo *root,
 						  workspace.startup_cost, workspace.total_cost,
 						  pathkeys, required_outer))
 	{
-		add_path(joinrel, (Path *)
-				 create_mergejoin_path(root,
-									   joinrel,
-									   jointype,
-									   &workspace,
-									   extra,
-									   outer_path,
-									   inner_path,
-									   extra->restrictlist,
-									   pathkeys,
-									   required_outer,
-									   mergeclauses,
-									   outersortkeys,
-									   innersortkeys,
-									   outer_presorted_keys));
+		Path	   *path;
+
+		path = (Path *) create_mergejoin_path(root,
+											  joinrel,
+											  jointype,
+											  &workspace,
+											  extra,
+											  outer_path,
+											  inner_path,
+											  extra->restrictlist,
+											  pathkeys,
+											  required_outer,
+											  mergeclauses,
+											  outersortkeys,
+											  innersortkeys,
+											  outer_presorted_keys);
+
+		/* Waste no memory if the path uses an existing ParamPathInfo */
+		if (PATH_REQ_OUTER(path) != required_outer)
+			bms_free(required_outer);
+
+		add_path(joinrel, path);
 	}
 	else
 	{
@@ -1476,18 +1490,25 @@ try_hashjoin_path(PlannerInfo *root,
 						  workspace.startup_cost, workspace.total_cost,
 						  NIL, required_outer))
 	{
-		add_path(joinrel, (Path *)
-				 create_hashjoin_path(root,
-									  joinrel,
-									  jointype,
-									  &workspace,
-									  extra,
-									  outer_path,
-									  inner_path,
-									  false,	/* parallel_hash */
-									  extra->restrictlist,
-									  required_outer,
-									  hashclauses));
+		Path	   *path;
+
+		path = (Path *) create_hashjoin_path(root,
+											 joinrel,
+											 jointype,
+											 &workspace,
+											 extra,
+											 outer_path,
+											 inner_path,
+											 false, /* parallel_hash */
+											 extra->restrictlist,
+											 required_outer,
+											 hashclauses);
+
+		/* Waste no memory if the path uses an existing ParamPathInfo */
+		if (PATH_REQ_OUTER(path) != required_outer)
+			bms_free(required_outer);
+
+		add_path(joinrel, path);
 	}
 	else
 	{

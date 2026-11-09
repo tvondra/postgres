@@ -2421,6 +2421,7 @@ create_nestloop_path(PlannerInfo *root,
 	NestPath   *pathnode = makeNode(NestPath);
 	Relids		inner_req_outer = PATH_REQ_OUTER(inner_path);
 	Relids		outerrelids;
+	List	   *jclauses = NIL;
 
 	/*
 	 * Paths are parameterized by top-level parents, so run parameterization
@@ -2442,7 +2443,6 @@ create_nestloop_path(PlannerInfo *root,
 	if (bms_overlap(inner_req_outer, outerrelids))
 	{
 		Bitmapset  *enforced_serials = get_param_path_clause_serials(inner_path);
-		List	   *jclauses = NIL;
 		ListCell   *lc;
 
 		foreach(lc, restrict_clauses)
@@ -2466,6 +2466,9 @@ create_nestloop_path(PlannerInfo *root,
 								  extra->sjinfo,
 								  required_outer,
 								  &restrict_clauses);
+	/* If that built a new list of clauses, jclauses is no longer needed */
+	if (restrict_clauses != jclauses)
+		list_free(jclauses);
 	pathnode->jpath.path.parallel_aware = false;
 	pathnode->jpath.path.parallel_safe = joinrel->consider_parallel &&
 		outer_path->parallel_safe && inner_path->parallel_safe;

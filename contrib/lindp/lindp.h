@@ -149,6 +149,7 @@ typedef RelOptInfo *(*LinDPSearchFunction) (PlannerInfo *root, List *rels);
 /* GUC variables (lindp.c) */
 extern int	lindp_seeds;
 extern bool lindp_crossproducts;
+extern int	lindp_max_param_paths;
 
 /* lindp_graph.c */
 extern LinDPGraph *lindp_build_graph(PlannerInfo *root, List *initial_rels);

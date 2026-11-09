@@ -19,6 +19,7 @@
 
 #include <limits.h>
 
+#include "common/int.h"
 #include "lib/stringinfo.h"
 #include "lindp.h"
 #include "miscadmin.h"
@@ -35,6 +36,13 @@ typedef struct LinDPEdgeSpan
 	int			right_min;
 	int			right_max;
 } LinDPEdgeSpan;
+
+/* a parameterized path of a join relation (lindp_limit_param_paths) */
+typedef struct LinDPParamPath
+{
+	int			nouter;			/* number of required outer relations */
+	int			index;			/* position in the pathlist */
+} LinDPParamPath;
 
 /*
  * lindp_nodes_span
@@ -83,9 +91,119 @@ lindp_linked(LinDPEdgeSpan *spans, int nspans, int i, int k, int j)
 }
 
 /*
+ * lindp_compare_param_paths
+ *		Order parameterized paths by the number of required outer relations,
+ *		and then by the position in the pathlist (qsort comparator).
+ */
+static int
+lindp_compare_param_paths(const void *a, const void *b)
+{
+	const LinDPParamPath *pa = (const LinDPParamPath *) a;
+	const LinDPParamPath *pb = (const LinDPParamPath *) b;
+
+	if (pa->nouter != pb->nouter)
+		return pg_cmp_s32(pa->nouter, pb->nouter);
+
+	return pg_cmp_s32(pa->index, pb->index);
+}
+
+/*
+ * lindp_limit_param_paths
+ *		Keep at most lindp.max_param_paths parameterized paths of a join
+ *		relation.
+ *
+ * Parameterized paths allow using the relation as the inner side of a
+ * nested loop, e.g. with index scans using the values from the outer side.
+ * The parameterization of a join path is the union of the parameterizations
+ * of its inputs (less the relations in the join).  So with many join
+ * clauses, and with outer joins (allowing parameterizations by relations
+ * outside the join), the number of distinct parameterizations of join
+ * relations grows combinatorially.  add_path keeps a parameterized path
+ * unless another path with a subset of the parameterization (and at least
+ * as useful pathkeys) is as cheap and doesn't return more rows, so a join
+ * relation may end up with hundreds of parameterized paths, and joining it
+ * with other relations considers their combinations with all the paths of
+ * the other relation.  The standard join search has the same problem, but
+ * LinDP++ is meant for joins of many relations, where it gets prohibitive.
+ *
+ * So we keep only the parameterized paths with the fewest required outer
+ * relations, which can be used in the most joins, and the cheapest ones
+ * among those.  The paths parameterized only by the lateral references of
+ * the relation (the unparameterized paths, if there are no lateral
+ * references) are always kept, as no path can have a smaller
+ * parameterization.  If there's no such path, we keep all the paths, so
+ * that no join that would be possible with all the paths becomes
+ * impossible.
+ *
+ * The pathlist remains sorted the way add_path sorted it.  The dropped paths
+ * are not freed, they're discarded with the DP row's memory context.
+ *
+ * This is not in the papers, where a DP cell holds a single plan.
+ */
+static void
+lindp_limit_param_paths(RelOptInfo *rel)
+{
+	int			npaths = list_length(rel->pathlist);
+	LinDPParamPath *params;
+	int			nparams = 0;
+	bool	   *keep;
+	List	   *pathlist = NIL;
+	ListCell   *lc;
+
+	if (lindp_max_param_paths < 0 || npaths <= lindp_max_param_paths)
+		return;
+
+	params = palloc_array(LinDPParamPath, npaths);
+	keep = palloc_array(bool, npaths);
+
+	foreach(lc, rel->pathlist)
+	{
+		Path	   *path = (Path *) lfirst(lc);
+		int			i = foreach_current_index(lc);
+
+		keep[i] = bms_is_subset(PATH_REQ_OUTER(path), rel->lateral_relids);
+
+		if (!keep[i])
+		{
+			params[nparams].nouter = bms_num_members(PATH_REQ_OUTER(path));
+			params[nparams].index = i;
+			nparams++;
+		}
+	}
+
+	/* no path with the minimal parameterization, or few parameterized paths */
+	if (nparams == npaths || nparams <= lindp_max_param_paths)
+	{
+		pfree(params);
+		pfree(keep);
+		return;
+	}
+
+	qsort(params, nparams, sizeof(LinDPParamPath), lindp_compare_param_paths);
+
+	for (int i = 0; i < lindp_max_param_paths; i++)
+		keep[params[i].index] = true;
+
+	foreach(lc, rel->pathlist)
+	{
+		if (keep[foreach_current_index(lc)])
+			pathlist = lappend(pathlist, lfirst(lc));
+	}
+
+	list_free(rel->pathlist);
+	rel->pathlist = pathlist;
+
+	pfree(params);
+	pfree(keep);
+}
+
+/*
  * lindp_finalize_rel
  *		Finish a join relation after all paths were added to it, the same
  *		way standard_join_search does.
+ *
+ * Unlike standard_join_search, this also limits the parameterized paths of
+ * the relation (see lindp_limit_param_paths).
  */
 void
 lindp_finalize_rel(PlannerInfo *root, RelOptInfo *rel)
@@ -101,6 +219,9 @@ lindp_finalize_rel(PlannerInfo *root, RelOptInfo *rel)
 	if (!is_top_rel)
 		generate_useful_gather_paths(root, rel, false);
 
+	/* Keep only the most useful parameterized paths. */
+	lindp_limit_param_paths(rel);
+
 	/* Find and save the cheapest paths for this rel */
 	set_cheapest(rel);
 
@@ -115,6 +236,7 @@ lindp_finalize_rel(PlannerInfo *root, RelOptInfo *rel)
 		Assert(IS_GROUPED_REL(grouped_rel));
 
 		generate_grouped_paths(root, grouped_rel, rel);
+		lindp_limit_param_paths(grouped_rel);
 		set_cheapest(grouped_rel);
 	}
 }

@@ -100,6 +100,7 @@ static bool lindp_adaptive_dp = true;
 static bool lindp_rerooting = true;
 int			lindp_seeds = 10;
 bool		lindp_crossproducts = true;
+int			lindp_max_param_paths = 16;
 
 /* a linearization to build the plan for */
 typedef struct LinDPCandidate
@@ -227,6 +228,19 @@ _PG_init(void)
 							 PGC_USERSET,
 							 0,
 							 NULL, NULL, NULL);
+
+	DefineCustomIntVariable("lindp.max_param_paths",
+							"Maximum number of parameterized paths kept for a join relation.",
+							"LinDP++ keeps the given number of parameterized paths of each join "
+							"relation it builds, preferring the paths with the fewest required "
+							"outer relations, in addition to the paths parameterized only by the "
+							"relation's lateral references.  -1 means no limit.",
+							&lindp_max_param_paths,
+							16,
+							-1, INT_MAX,
+							PGC_USERSET,
+							0,
+							NULL, NULL, NULL);
 
 	MarkGUCPrefixReserved("lindp");
 

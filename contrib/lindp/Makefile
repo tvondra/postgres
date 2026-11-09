@@ -44,6 +44,7 @@ REGRESS = \
 	lindp_lateral_rigid \
 	lindp_nested_outer_joins \
 	lindp_outer_joins_failure \
+	lindp_param_paths \
 	lindp_rigid_both_ways \
 	lindp_rigid_head_tail \
 	lindp_rigid_split_tail \

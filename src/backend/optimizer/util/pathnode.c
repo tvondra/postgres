@@ -681,12 +681,18 @@ add_path(RelOptInfo *parent_rel, Path *new_path)
  *	  and have lower bounds for its costs.
  *
  * Note that we do not know the path's rowcount, since getting an estimate for
- * that is too expensive to do before prechecking.  We assume here that paths
- * of a superset parameterization will generate fewer rows; if that holds,
- * then paths with different parameterizations cannot dominate each other
- * and so we can simply ignore existing paths of another parameterization.
- * (In the infrequent cases where that rule of thumb fails, add_path will
- * get rid of the inferior path.)
+ * that is too expensive to do before prechecking.  However, all paths of the
+ * same parameterization have the same rowcount, so if we already have a
+ * ParamPathInfo for the path's parameterization, it tells us the rowcount,
+ * and we can reject the path if an old path with a subset of the
+ * parameterization dominates it.  This matters when there are many different
+ * parameterizations, because then most new paths are dominated by paths of
+ * a smaller parameterization.  Without a ParamPathInfo, we assume here that
+ * paths of a superset parameterization will generate fewer rows; if that
+ * holds, then paths with different parameterizations cannot dominate each
+ * other and so we can simply ignore existing paths of another
+ * parameterization.  (In the infrequent cases where that rule of thumb
+ * fails, add_path will get rid of the inferior path.)
  *
  * At the time this is called, we haven't actually built a Path structure,
  * so the required information has to be passed piecemeal.
@@ -698,6 +704,8 @@ add_path_precheck(RelOptInfo *parent_rel, int disabled_nodes,
 {
 	List	   *new_path_pathkeys;
 	bool		consider_startup;
+	ParamPathInfo *ppi = NULL;
+	bool		ppi_looked_up = false;
 	ListCell   *p1;
 
 	/* Pretend parameterized paths have no pathkeys, per add_path policy */
@@ -727,9 +735,10 @@ add_path_precheck(RelOptInfo *parent_rel, int disabled_nodes,
 
 		/*
 		 * We are looking for an old_path with the same parameterization (and
-		 * by assumption the same rowcount) that dominates the new path on
-		 * pathkeys as well as both cost metrics.  If we find one, we can
-		 * reject the new path.
+		 * by assumption the same rowcount), or with a subset of it and no
+		 * more rows (see above), that dominates the new path on pathkeys as
+		 * well as both cost metrics.  If we find one, we can reject the new
+		 * path.
 		 *
 		 * Cost comparisons here should match compare_path_costs_fuzzily.
 		 */
@@ -751,6 +760,25 @@ add_path_precheck(RelOptInfo *parent_rel, int disabled_nodes,
 				{
 					/* Found an old path that dominates the new one */
 					return false;
+				}
+
+				/*
+				 * An old path with a subset of the parameterization dominates
+				 * the new one too, if it doesn't generate more rows, and the
+				 * new path can't win on parallel safety.  We know the new
+				 * path's rowcount only if there's a ParamPathInfo already.
+				 */
+				if (required_outer &&
+					bms_is_subset(PATH_REQ_OUTER(old_path), required_outer) &&
+					(old_path->parallel_safe || !parent_rel->consider_parallel))
+				{
+					if (!ppi_looked_up)
+					{
+						ppi = find_param_path_info(parent_rel, required_outer);
+						ppi_looked_up = true;
+					}
+					if (ppi && old_path->rows <= ppi->ppi_rows)
+						return false;
 				}
 			}
 		}

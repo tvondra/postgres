@@ -1176,6 +1176,9 @@ good thing anyway.  The restriction is useful in particular to support
 pre-filtering of join paths in add_path_precheck.  Without this rule we
 could never reject a parameterized path in advance of computing its rowcount
 estimate, which would greatly reduce the value of the pre-filter mechanism.
+Once we have a ParamPathInfo for the path's parameterization, the rule also
+lets add_path_precheck reject a path that's dominated by a path with a
+subset of that parameterization.
 
 To limit planning time, we have to avoid generating an unreasonably large
 number of parameterized paths.  We do this by only generating parameterized

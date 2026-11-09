@@ -1940,6 +1940,15 @@ typedef struct PathTarget
  * better to materialize a copy.)  Use get_param_path_clause_serials() to
  * compute the set of rinfo_serial numbers for a Path that might not be for a
  * baserel.
+ *
+ * ppi_eclauses is only used in ParamPathInfos for join relations, and only
+ * if ppi_eclauses_valid is true.  It caches the join clauses generated from
+ * EquivalenceClasses to link the join relation to the specified outer rels.
+ * Unlike the subset of them to be enforced at the join, that list doesn't
+ * depend on how the join is formed, but get_joinrel_parampathinfo() needs it
+ * for every parameterized path for the join relation, and generating it can
+ * be expensive.  ParamPathInfos for join relations made elsewhere, such as
+ * for append paths of partitionwise joins, don't have it.
  */
 typedef struct ParamPathInfo
 {
@@ -1951,6 +1960,8 @@ typedef struct ParamPathInfo
 	Cardinality ppi_rows;		/* estimated number of result tuples */
 	List	   *ppi_clauses;	/* join clauses available from outer rels */
 	Bitmapset  *ppi_serials;	/* set of rinfo_serial for enforced quals */
+	List	   *ppi_eclauses;	/* EC join clauses (join rels only) */
+	bool		ppi_eclauses_valid; /* is ppi_eclauses valid? */
 } ParamPathInfo;
 
 

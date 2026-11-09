@@ -4391,6 +4391,9 @@ do { \
 		new_ppi->ppi_clauses = old_ppi->ppi_clauses;
 		ADJUST_CHILD_ATTRS(new_ppi->ppi_clauses);
 		new_ppi->ppi_serials = bms_copy(old_ppi->ppi_serials);
+		/* only the join search needs the EC clauses, we're past that */
+		new_ppi->ppi_eclauses = NIL;
+		new_ppi->ppi_eclauses_valid = false;
 		add_param_path_info(rel, new_ppi);
 
 		MemoryContextSwitchTo(oldcontext);

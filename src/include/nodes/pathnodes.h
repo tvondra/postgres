@@ -806,6 +806,8 @@ typedef struct PartitionSchemeData *PartitionScheme;
  *		pathlist - List of Path nodes, one for each potentially useful
  *				   method of generating the relation
  *		ppilist - ParamPathInfo nodes for parameterized Paths, if any
+ *		ppi_hash - hash table indexing ppilist by ppi_req_outer, built
+ *				   once ppilist gets long (see find_param_path_info)
  *		cheapest_startup_path - the pathlist member with lowest startup cost
  *			(regardless of ordering) among the unparameterized paths;
  *			or NULL if there is no unparameterized path
@@ -1052,6 +1054,8 @@ typedef struct RelOptInfo
 	 */
 	List	   *pathlist;		/* Path structures */
 	List	   *ppilist;		/* ParamPathInfos used in pathlist */
+	/* optional hash table for fast lookup; contains same PPIs as list */
+	struct ppi_hash *ppi_hash pg_node_attr(read_write_ignore);
 	List	   *partial_pathlist;	/* partial Paths */
 	struct Path *cheapest_startup_path;
 	struct Path *cheapest_total_path;

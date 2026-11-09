@@ -4391,7 +4391,7 @@ do { \
 		new_ppi->ppi_clauses = old_ppi->ppi_clauses;
 		ADJUST_CHILD_ATTRS(new_ppi->ppi_clauses);
 		new_ppi->ppi_serials = bms_copy(old_ppi->ppi_serials);
-		rel->ppilist = lappend(rel->ppilist, new_ppi);
+		add_param_path_info(rel, new_ppi);
 
 		MemoryContextSwitchTo(oldcontext);
 	}

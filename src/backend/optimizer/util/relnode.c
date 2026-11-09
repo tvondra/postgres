@@ -47,6 +47,28 @@ typedef struct JoinHashEntry
 	RelOptInfo *join_rel;
 } JoinHashEntry;
 
+/* Hash table entry in RelOptInfo.ppi_hash */
+typedef struct PPIHashEntry
+{
+	Relids		req_outer;		/* hash key: ppi_req_outer of the PPI */
+	ParamPathInfo *ppi;
+	char		status;			/* hash status */
+} PPIHashEntry;
+
+/* Threshold for switching from list to hash table */
+#define PPI_HASH_THRESHOLD 32
+
+#define SH_PREFIX				ppi
+#define SH_ELEMENT_TYPE			PPIHashEntry
+#define SH_KEY_TYPE				Relids
+#define SH_KEY					req_outer
+#define SH_HASH_KEY(tb, key)	bms_hash_value(key)
+#define SH_EQUAL(tb, a, b)		bms_equal(a, b)
+#define SH_SCOPE				static inline
+#define SH_DECLARE
+#define SH_DEFINE
+#include "lib/simplehash.h"
+
 /* Hook for plugins to get control in build_simple_rel() */
 build_simple_rel_hook_type build_simple_rel_hook = NULL;
 
@@ -238,6 +260,7 @@ build_simple_rel(PlannerInfo *root, int relid, RelOptInfo *parent)
 	rel->reltarget = create_empty_pathtarget();
 	rel->pathlist = NIL;
 	rel->ppilist = NIL;
+	rel->ppi_hash = NULL;
 	rel->partial_pathlist = NIL;
 	rel->cheapest_startup_path = NULL;
 	rel->cheapest_total_path = NULL;
@@ -511,6 +534,7 @@ build_grouped_rel(PlannerInfo *root, RelOptInfo *rel)
 	 */
 	grouped_rel->pathlist = NIL;
 	grouped_rel->ppilist = NIL;
+	grouped_rel->ppi_hash = NULL;
 	grouped_rel->partial_pathlist = NIL;
 	grouped_rel->cheapest_startup_path = NULL;
 	grouped_rel->cheapest_total_path = NULL;
@@ -876,6 +900,7 @@ build_join_rel(PlannerInfo *root,
 	joinrel->reltarget = create_empty_pathtarget();
 	joinrel->pathlist = NIL;
 	joinrel->ppilist = NIL;
+	joinrel->ppi_hash = NULL;
 	joinrel->partial_pathlist = NIL;
 	joinrel->cheapest_startup_path = NULL;
 	joinrel->cheapest_total_path = NULL;
@@ -1083,6 +1108,7 @@ build_child_join_rel(PlannerInfo *root, RelOptInfo *outer_rel,
 	joinrel->reltarget = create_empty_pathtarget();
 	joinrel->pathlist = NIL;
 	joinrel->ppilist = NIL;
+	joinrel->ppi_hash = NULL;
 	joinrel->partial_pathlist = NIL;
 	joinrel->cheapest_startup_path = NULL;
 	joinrel->cheapest_total_path = NULL;
@@ -1867,7 +1893,7 @@ get_baserel_parampathinfo(PlannerInfo *root, RelOptInfo *baserel,
 	ppi->ppi_rows = rows;
 	ppi->ppi_clauses = pclauses;
 	ppi->ppi_serials = pserials;
-	baserel->ppilist = lappend(baserel->ppilist, ppi);
+	add_param_path_info(baserel, ppi);
 
 	return ppi;
 }
@@ -2108,7 +2134,7 @@ get_joinrel_parampathinfo(PlannerInfo *root, RelOptInfo *joinrel,
 	ppi->ppi_rows = rows;
 	ppi->ppi_clauses = NIL;
 	ppi->ppi_serials = NULL;
-	joinrel->ppilist = lappend(joinrel->ppilist, ppi);
+	add_param_path_info(joinrel, ppi);
 
 	return ppi;
 }
@@ -2147,7 +2173,7 @@ get_appendrel_parampathinfo(RelOptInfo *appendrel, Relids required_outer)
 	ppi->ppi_rows = 0;
 	ppi->ppi_clauses = NIL;
 	ppi->ppi_serials = NULL;
-	appendrel->ppilist = lappend(appendrel->ppilist, ppi);
+	add_param_path_info(appendrel, ppi);
 
 	return ppi;
 }
@@ -2174,23 +2200,96 @@ get_wrapper_parampathinfo(Path *subpath)
 }
 
 /*
+ * build_ppi_hash
+ *	  Construct the auxiliary hash table for the ParamPathInfos of a relation.
+ *
+ * For the same reason as explained in mark_dummy_rel(), allocate the hash
+ * table in the same context the given RelOptInfo is in.
+ */
+static void
+build_ppi_hash(RelOptInfo *rel)
+{
+	ListCell   *lc;
+
+	rel->ppi_hash = ppi_create(GetMemoryChunkContext(rel),
+							   list_length(rel->ppilist), NULL);
+
+	foreach(lc, rel->ppilist)
+	{
+		ParamPathInfo *ppi = (ParamPathInfo *) lfirst(lc);
+		PPIHashEntry *entry;
+		bool		found;
+
+		entry = ppi_insert(rel->ppi_hash, ppi->ppi_req_outer, &found);
+		Assert(!found);
+		entry->ppi = ppi;
+	}
+}
+
+/*
  * Returns a ParamPathInfo for the parameterization given by required_outer, if
  * already available in the given rel. Returns NULL otherwise.
  */
 ParamPathInfo *
 find_param_path_info(RelOptInfo *rel, Relids required_outer)
 {
-	ListCell   *lc;
+	/*
+	 * Switch to using hash lookup when the list grows "too long", which can
+	 * happen when many combinations of outer rels can supply parameters to
+	 * the rel.
+	 */
+	if (!rel->ppi_hash && list_length(rel->ppilist) > PPI_HASH_THRESHOLD)
+		build_ppi_hash(rel);
 
-	foreach(lc, rel->ppilist)
+	if (rel->ppi_hash)
 	{
-		ParamPathInfo *ppi = (ParamPathInfo *) lfirst(lc);
+		PPIHashEntry *entry;
 
-		if (bms_equal(ppi->ppi_req_outer, required_outer))
-			return ppi;
+		/* PPIs must be added with add_param_path_info() */
+		Assert(rel->ppi_hash->members == list_length(rel->ppilist));
+
+		entry = ppi_lookup(rel->ppi_hash, required_outer);
+		if (entry)
+			return entry->ppi;
+	}
+	else
+	{
+		ListCell   *lc;
+
+		foreach(lc, rel->ppilist)
+		{
+			ParamPathInfo *ppi = (ParamPathInfo *) lfirst(lc);
+
+			if (bms_equal(ppi->ppi_req_outer, required_outer))
+				return ppi;
+		}
 	}
 
 	return NULL;
+}
+
+/*
+ * add_param_path_info
+ *	  Add a ParamPathInfo to the given relation's ppilist.  Also add it to
+ *	  the auxiliary hash table if there is one.
+ *
+ * The caller must have checked that the relation has no ParamPathInfo for
+ * the same parameterization yet.
+ */
+void
+add_param_path_info(RelOptInfo *rel, ParamPathInfo *ppi)
+{
+	rel->ppilist = lappend(rel->ppilist, ppi);
+
+	if (rel->ppi_hash)
+	{
+		PPIHashEntry *entry;
+		bool		found;
+
+		entry = ppi_insert(rel->ppi_hash, ppi->ppi_req_outer, &found);
+		Assert(!found);
+		entry->ppi = ppi;
+	}
 }
 
 /*

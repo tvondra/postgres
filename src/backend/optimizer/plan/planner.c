@@ -8776,6 +8776,7 @@ create_unique_paths(PlannerInfo *root, RelOptInfo *rel, SpecialJoinInfo *sjinfo)
 	 */
 	unique_rel->pathlist = NIL;
 	unique_rel->ppilist = NIL;
+	unique_rel->ppi_hash = NULL;
 	unique_rel->partial_pathlist = NIL;
 	unique_rel->cheapest_startup_path = NULL;
 	unique_rel->cheapest_total_path = NULL;
@@ -9150,6 +9151,7 @@ create_partial_unique_paths(PlannerInfo *root, RelOptInfo *input_rel,
 	 */
 	partial_unique_rel->pathlist = NIL;
 	partial_unique_rel->ppilist = NIL;
+	partial_unique_rel->ppi_hash = NULL;
 	partial_unique_rel->partial_pathlist = NIL;
 	partial_unique_rel->cheapest_startup_path = NULL;
 	partial_unique_rel->cheapest_total_path = NULL;

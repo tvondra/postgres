@@ -547,6 +547,52 @@ CREATE FUNCTION test1 (anyelement) RETURNS anyarray LANGUAGE SQL
 SELECT test1(0);
 RESET check_function_bodies;
 
+
+-- A range type whose canonical function we can write in SQL. The shell type
+-- comes first because a SQL function may not mention a shell type; CREATE OR
+-- REPLACE below keeps the OID that the range type has already recorded.
+SET check_function_bodies = off;
+
+CREATE TYPE trigrange;
+CREATE FUNCTION trigrange_canonical(trigrange) RETURNS trigrange
+  LANGUAGE internal IMMUTABLE AS 'int4range_canonical';
+CREATE TYPE trigrange AS RANGE (SUBTYPE = int4, CANONICAL = trigrange_canonical);
+
+-- Restrict the recursion to a single extra level: the nested victim() call finds
+-- t.d already set and does not re-enter again.
+CREATE FUNCTION reenter_once() RETURNS int
+LANGUAGE plpgsql VOLATILE AS $$
+BEGIN
+  IF coalesce(current_setting('victim.recursed', true), '0')::int <> 0 THEN
+    RETURN 0;
+  END IF;
+  PERFORM set_config('victim.recursed', '1', false);
+  RAISE NOTICE 'reenter_once: calling victim() recursively';
+  PERFORM victim(42);
+  RAISE NOTICE 'reenter_once: recursive victim() returned';
+  RETURN 0;
+END $$;
+
+CREATE OR REPLACE FUNCTION trigrange_canonical(trigrange) RETURNS trigrange
+LANGUAGE sql VOLATILE AS $$
+  SELECT reenter_once();
+  SELECT $1;
+$$;
+
+-- Two statements, so the function is not inlined.  The second one carries the
+-- unknown trigrange literal, so parse analysis of that statement calls
+-- trigrange_canonical().
+CREATE FUNCTION victim(int) RETURNS int
+LANGUAGE sql VOLATILE AS $$
+  SELECT 0 WHERE false;
+  SELECT $1 WHERE '[7,8)'::trigrange IS NOT NULL;
+$$;
+
+SELECT set_config('victim.recursed', '0', false);
+SELECT victim(1);
+
+RESET check_function_bodies;
+
 -- Cleanup
 DROP SCHEMA temp_func_test CASCADE;
 DROP USER regress_unpriv_user;

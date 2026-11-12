@@ -939,6 +939,17 @@ prepare_next_query(SQLFunctionHashEntry *func)
 	}
 
 	/*
+	 * If we have re-entrantly evluated the same function during parsing we
+	 * we skip doing anything with the result as we already have processed the
+	 * plan source and doing so twice would corrupt our state.
+	 */
+	if (list_length(func->plansource_list) > qindex)
+	{
+		DropCachedPlan(plansource);
+		return;
+	}
+
+	/*
 	 * Check that there are no statements we don't want to allow.
 	 */
 	check_sql_fn_statement(queryTree_list);
